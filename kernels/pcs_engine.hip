@@ -155,35 +155,6 @@ __global__ void build_rpb_deltas_kernel(
     }
 }
 
-// Assemble B_rpb[h, 1 + q, y*W + x] = rpb_y[q, y, h] + rpb_x[q, x, h], with row 0 (presence_token) = 0
-__global__ void assemble_rpb_bias_kernel(
-    const __half* __restrict__ rpb_y,
-    const __half* __restrict__ rpb_x,
-    float* __restrict__ bias_out,
-    int nheads, int Q, int H, int W) {
-    int HW = H * W;
-    int Sq = 1 + Q;
-    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t total = static_cast<size_t>(nheads) * Sq * HW;
-    if (idx >= total) return;
-
-    int hw = static_cast<int>(idx % HW);
-    size_t rem = idx / HW;
-    int q_row = static_cast<int>(rem % Sq);
-    int h = static_cast<int>(rem / Sq);
-
-    if (q_row == 0) {
-        bias_out[idx] = 0.0f;
-        return;
-    }
-    int q = q_row - 1;
-    int y = hw / W;
-    int x = hw % W;
-    float vy = __half2float(rpb_y[(q * H + y) * nheads + h]);
-    float vx = __half2float(rpb_x[(q * W + x) * nheads + h]);
-    bias_out[idx] = vy + vx;
-}
-
 __global__ void prepend_presence_kernel(
     const __half* __restrict__ pres_tok, const __half* __restrict__ output_200,
     const __half* __restrict__ qpos_200,
@@ -295,7 +266,6 @@ struct HaloSamPcsEngine {
     __half *dec_qkv = nullptr, *dec_q = nullptr, *dec_k = nullptr, *dec_v = nullptr, *dec_attn = nullptr, *dec_mlp = nullptr;
     __half *dec_out_norm = nullptr, *bbox_hid = nullptr, *bbox_hid2 = nullptr, *bbox_delta = nullptr;
     __half *rpb_in = nullptr, *rpb_hid = nullptr, *rpb_y = nullptr, *rpb_x = nullptr;
-    float* rpb_bias_f32 = nullptr;
 
     __half *pres_hid = nullptr, *pres_hid2 = nullptr, *pres_logit_dev = nullptr;
     __half *dp_p0 = nullptr, *dp_p1 = nullptr, *dp_pooled = nullptr, *dp_pproj = nullptr, *dp_hs = nullptr, *dp_scores = nullptr;
@@ -303,8 +273,16 @@ struct HaloSamPcsEngine {
     __half *seg_mem_chw = nullptr, *seg_tmp_a = nullptr, *seg_tmp_b = nullptr, *conv3_ws = nullptr;
     __half *kept_q = nullptr, *kept_emb = nullptr, *kept_emb2 = nullptr;
     float* masks_288_dev = nullptr;
+    __half* clip_out_dev = nullptr;
+
+    hipStream_t cap_stream = nullptr;
+    hipGraphExec_t clip_graph_exec = nullptr;
+    bool clip_graph_tried = false;
+    int clip_calls = 0;
 
     ~HaloSamPcsEngine() {
+        if (clip_graph_exec) (void)hipGraphExecDestroy(clip_graph_exec);
+        if (cap_stream) (void)hipStreamDestroy(cap_stream);
         for (void* p : owned) (void)hipFree(p);
         owned.clear();
     }
@@ -333,6 +311,30 @@ static void run_packed_mha(
     halo_mha_f16(q_buf, k_buf, v_buf, attn_buf, Sq, Sk, H, D_head,
                  1.0f / sqrtf(static_cast<float>(D_head)), causal, key_pad_mask, attn_bias_f32, stream);
     halo_fp16_gemm_bias_res(attn_buf, m.out_w, m.out_b, residual_opt, out_buf, Sq, E, E, stream);
+}
+
+static void run_clip_layers(HaloSamPcsEngine* eng, __half* out_dev, hipStream_t stream) {
+    hipLaunchKernelGGL(clip_embed_lookup_kernel, dim3((32 * 1024 + 255) / 256), dim3(256), 0, stream,
+                       eng->tok_embed, eng->pos_embed, eng->tok_ids_dev, eng->clip_x, 32, 1024);
+
+    for (int i = 0; i < 24; ++i) {
+        const ClipBlockWeights& b = eng->clip_blocks[i];
+        halo_layernorm_fp16(eng->clip_x, b.ln1_w, b.ln1_b, eng->clip_tmp, 32, 1024, 1e-5f, stream);
+        run_packed_mha(b.attn, eng->clip_tmp, eng->clip_tmp, eng->clip_tmp,
+                       eng->clip_qkv, eng->clip_q, eng->clip_k, eng->clip_v, eng->clip_attn,
+                       eng->clip_x, eng->clip_tmp, 32, 32, 16, 64, 1, nullptr, nullptr, stream);
+        HIP_CHECK(hipMemcpyAsync(eng->clip_x, eng->clip_tmp, 32 * 1024 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+
+        halo_layernorm_fp16(eng->clip_x, b.ln2_w, b.ln2_b, eng->clip_tmp, 32, 1024, 1e-5f, stream);
+        halo_fp16_gemm_bias_res(eng->clip_tmp, b.fc_w, b.fc_b, nullptr, eng->clip_mlp, 32, 4096, 1024, stream);
+        halo_gelu_fp16(eng->clip_mlp, eng->clip_mlp, 32 * 4096, stream);
+        halo_fp16_gemm_bias_res(eng->clip_mlp, b.proj_w, b.proj_b, eng->clip_x, eng->clip_tmp, 32, 1024, 4096, stream);
+        HIP_CHECK(hipMemcpyAsync(eng->clip_x, eng->clip_tmp, 32 * 1024 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+    }
+
+    halo_layernorm_fp16(eng->clip_x, eng->ln_final_w, eng->ln_final_b, eng->clip_tmp, 32, 1024, 1e-5f, stream);
+    halo_fp16_gemm_bias_res(eng->clip_tmp, eng->resizer_w, eng->resizer_b, nullptr,
+                            out_dev, 32, 256, 1024, stream);
 }
 
 }  // namespace
@@ -492,7 +494,8 @@ HaloSamPcsEngine* halo_pcs_create(const char* pcs_safetensors_path, int verbose)
     eng->clip_k      = static_cast<__half*>(alloc_gpu(32 * 1024 * sizeof(__half)));
     eng->clip_v      = static_cast<__half*>(alloc_gpu(32 * 1024 * sizeof(__half)));
     eng->clip_attn   = static_cast<__half*>(alloc_gpu(32 * 1024 * sizeof(__half)));
-    eng->clip_mlp    = static_cast<__half*>(alloc_gpu(32 * 4096 * sizeof(__half)));
+    eng->clip_mlp     = static_cast<__half*>(alloc_gpu(32 * 4096 * sizeof(__half)));
+    eng->clip_out_dev = static_cast<__half*>(alloc_gpu(32 * 256 * sizeof(__half)));
 
     eng->pos_enc_72_chw = static_cast<__half*>(alloc_gpu(256ULL * 72 * 72 * sizeof(__half)));
     eng->pos_enc_72_hwc = static_cast<__half*>(alloc_gpu(5184ULL * 256 * sizeof(__half)));
@@ -539,7 +542,6 @@ HaloSamPcsEngine* halo_pcs_create(const char* pcs_safetensors_path, int verbose)
     eng->rpb_hid      = static_cast<__half*>(alloc_gpu(200 * 72 * 256 * sizeof(__half)));
     eng->rpb_y        = static_cast<__half*>(alloc_gpu(200 * 72 * 8 * sizeof(__half)));
     eng->rpb_x        = static_cast<__half*>(alloc_gpu(200 * 72 * 8 * sizeof(__half)));
-    eng->rpb_bias_f32 = static_cast<float*>(alloc_gpu(8ULL * 201 * 5184 * sizeof(float)));
 
     eng->pres_hid       = static_cast<__half*>(alloc_gpu(256 * sizeof(__half)));
     eng->pres_hid2      = static_cast<__half*>(alloc_gpu(256 * sizeof(__half)));
@@ -586,31 +588,41 @@ int halo_pcs_encode_text(
     HIP_CHECK(hipMemcpyAsync(eng->tok_ids_dev, token_ids_32, 32 * sizeof(int32_t), hipMemcpyHostToDevice, stream));
     HIP_CHECK(hipMemcpyAsync(out_pad_mask_32_dev, h_pad, 32, hipMemcpyHostToDevice, stream));
 
-    hipLaunchKernelGGL(clip_embed_lookup_kernel, dim3((32 * 1024 + 255) / 256), dim3(256), 0, stream,
-                       eng->tok_embed, eng->pos_embed, eng->tok_ids_dev, eng->clip_x, 32, 1024);
-
-    for (int i = 0; i < 24; ++i) {
-        const ClipBlockWeights& b = eng->clip_blocks[i];
-        halo_layernorm_fp16(eng->clip_x, b.ln1_w, b.ln1_b, eng->clip_tmp, 32, 1024, 1e-5f, stream);
-        run_packed_mha(b.attn, eng->clip_tmp, eng->clip_tmp, eng->clip_tmp,
-                       eng->clip_qkv, eng->clip_q, eng->clip_k, eng->clip_v, eng->clip_attn,
-                       eng->clip_x, eng->clip_tmp, 32, 32, 16, 64, 1, nullptr, nullptr, stream);
-        HIP_CHECK(hipMemcpyAsync(eng->clip_x, eng->clip_tmp, 32 * 1024 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
-
-        halo_layernorm_fp16(eng->clip_x, b.ln2_w, b.ln2_b, eng->clip_tmp, 32, 1024, 1e-5f, stream);
-        halo_fp16_gemm_bias_res(eng->clip_tmp, b.fc_w, b.fc_b, nullptr, eng->clip_mlp, 32, 4096, 1024, stream);
-        halo_gelu_fp16(eng->clip_mlp, eng->clip_mlp, 32 * 4096, stream);
-        halo_fp16_gemm_bias_res(eng->clip_mlp, b.proj_w, b.proj_b, eng->clip_x, eng->clip_tmp, 32, 1024, 4096, stream);
-        HIP_CHECK(hipMemcpyAsync(eng->clip_x, eng->clip_tmp, 32 * 1024 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+    if (eng->clip_graph_exec) {
+        HIP_CHECK(hipGraphLaunch(eng->clip_graph_exec, stream));
+    } else if (eng->clip_calls >= 1 && !eng->clip_graph_tried) {
+        eng->clip_graph_tried = true;
+        HIP_CHECK(hipStreamSynchronize(stream));
+        if (hipStreamCreateWithFlags(&eng->cap_stream, hipStreamNonBlocking) == hipSuccess) {
+            hipGraph_t graph = nullptr;
+            if (hipStreamBeginCapture(eng->cap_stream, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                run_clip_layers(eng, eng->clip_out_dev, eng->cap_stream);
+                if (hipStreamEndCapture(eng->cap_stream, &graph) == hipSuccess && graph != nullptr) {
+                    if (hipGraphInstantiate(&eng->clip_graph_exec, graph, nullptr, nullptr, 0) != hipSuccess) {
+                        eng->clip_graph_exec = nullptr;
+                    }
+                    (void)hipGraphDestroy(graph);
+                }
+            }
+        }
+        if (eng->clip_graph_exec) {
+            HIP_CHECK(hipGraphLaunch(eng->clip_graph_exec, stream));
+        } else {
+            run_clip_layers(eng, eng->clip_out_dev, stream);
+        }
+    } else {
+        run_clip_layers(eng, eng->clip_out_dev, stream);
     }
+    ++eng->clip_calls;
 
-    halo_layernorm_fp16(eng->clip_x, eng->ln_final_w, eng->ln_final_b, eng->clip_tmp, 32, 1024, 1e-5f, stream);
-    halo_fp16_gemm_bias_res(eng->clip_tmp, eng->resizer_w, eng->resizer_b, nullptr,
-                            out_text_32x256_dev, 32, 256, 1024, stream);
+    HIP_CHECK(hipMemcpyAsync(out_text_32x256_dev, eng->clip_out_dev,
+                             32 * 256 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
     return 0;
 }
 
-int halo_pcs_decode(
+}  // extern "C"
+
+static int pcs_decode_internal(
     HaloSamPcsEngine* eng,
     const HaloVisionOutputs* vis,
     const __half* text_32x256_dev,
@@ -619,7 +631,8 @@ int halo_pcs_decode(
     int max_dets,
     float* out_boxes_xyxy_norm_host,
     float* out_scores_host,
-    float* out_masks_288_host,
+    float* out_masks_288_host_opt,
+    const float** out_masks_288_dev_opt,
     int* out_num_dets,
     hipStream_t stream) {
     if (!eng || !vis || !text_32x256_dev || !pad_mask_32_dev || !out_num_dets) return -1;
@@ -718,10 +731,6 @@ int halo_pcs_decode(
         halo_relu_f16(eng->rpb_hid, eng->rpb_hid, 200ULL * 72 * 256, stream);
         halo_fp16_gemm_bias_res(eng->rpb_hid, eng->rpb_x_w1, eng->rpb_x_b1, nullptr, eng->rpb_x, 200 * 72, 8, 256, stream);
 
-        size_t rpb_elems = 8ULL * 201 * 5184;
-        hipLaunchKernelGGL(assemble_rpb_bias_kernel, dim3(static_cast<unsigned>((rpb_elems + 255) / 256)), dim3(256), 0, stream,
-                           eng->rpb_y, eng->rpb_x, eng->rpb_bias_f32, 8, 200, 72, 72);
-
         // Prepend presence_token -> dec_tgt [201, 256], dec_qpos [201, 256]
         hipLaunchKernelGGL(prepend_presence_kernel, dim3((201 * 256 + 255) / 256), dim3(256), 0, stream,
                            eng->dec_pres, eng->dec_out, eng->dec_out_norm, eng->dec_tgt, eng->dec_qpos, 200, 256);
@@ -750,8 +759,8 @@ int halo_pcs_decode(
         halo_fp16_gemm_bias_res(eng->dec_tmp, dl.cross_attn.in_w,           dl.cross_attn.in_b,       nullptr, eng->dec_q, 201,  256, 256, stream);
         halo_fp16_gemm_bias_res(eng->img_tmp, dl.cross_attn.in_w + 256*256, dl.cross_attn.in_b + 256, nullptr, eng->img_k, 5184, 256, 256, stream);
         halo_fp16_gemm_bias_res(eng->img_mem, dl.cross_attn.in_w + 512*256, dl.cross_attn.in_b + 512, nullptr, eng->img_v, 5184, 256, 256, stream);
-        halo_mha_f16(eng->dec_q, eng->img_k, eng->img_v, eng->dec_attn, 201, 5184, 8, 32,
-                     1.0f / sqrtf(32.0f), 0, nullptr, eng->rpb_bias_f32, stream);
+        halo_mha_f16_sep_rpb(eng->dec_q, eng->img_k, eng->img_v, eng->dec_attn, 201, 5184, 8, 32,
+                             1.0f / sqrtf(32.0f), eng->rpb_y, eng->rpb_x, 1, 72, 72, stream);
         halo_fp16_gemm_bias_res(eng->dec_attn, dl.cross_attn.out_w, dl.cross_attn.out_b, eng->dec_tgt,
                                 eng->dec_tmp, 201, 256, 256, stream);
         halo_layernorm_fp16(eng->dec_tmp, dl.norm1_w, dl.norm1_b, eng->dec_tgt, 201, 256, 1e-5f, stream);
@@ -875,10 +884,51 @@ int halo_pcs_decode(
     halo_fp16_gemm_bias_res(eng->kept_emb2, eng->mask_emb_w[2], eng->mask_emb_b[2], nullptr, eng->kept_q, K, 256, 256, stream);
 
     halo_mask_dot_chw_f32(eng->kept_q, eng->seg_tmp_a, eng->masks_288_dev, K, 256, 288 * 288, stream);
-    HIP_CHECK(hipMemcpyAsync(out_masks_288_host, eng->masks_288_dev,
-                             static_cast<size_t>(K) * 288 * 288 * sizeof(float), hipMemcpyDeviceToHost, stream));
-    HIP_CHECK(hipStreamSynchronize(stream));
+    if (out_masks_288_dev_opt) {
+        *out_masks_288_dev_opt = eng->masks_288_dev;
+    }
+    if (out_masks_288_host_opt) {
+        HIP_CHECK(hipMemcpyAsync(out_masks_288_host_opt, eng->masks_288_dev,
+                                 static_cast<size_t>(K) * 288 * 288 * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+    }
     return 0;
+}
+
+extern "C" {
+
+int halo_pcs_decode(
+    HaloSamPcsEngine* eng,
+    const HaloVisionOutputs* vis,
+    const __half* text_32x256_dev,
+    const uint8_t* pad_mask_32_dev,
+    float score_threshold,
+    int max_dets,
+    float* out_boxes_xyxy_norm_host,
+    float* out_scores_host,
+    float* out_masks_288_host,
+    int* out_num_dets,
+    hipStream_t stream) {
+    return pcs_decode_internal(
+        eng, vis, text_32x256_dev, pad_mask_32_dev, score_threshold, max_dets,
+        out_boxes_xyxy_norm_host, out_scores_host, out_masks_288_host, nullptr, out_num_dets, stream);
+}
+
+int halo_pcs_decode_dev(
+    HaloSamPcsEngine* eng,
+    const HaloVisionOutputs* vis,
+    const __half* text_32x256_dev,
+    const uint8_t* pad_mask_32_dev,
+    float score_threshold,
+    int max_dets,
+    float* out_boxes_xyxy_norm_host,
+    float* out_scores_host,
+    const float** out_masks_288_dev,
+    int* out_num_dets,
+    hipStream_t stream) {
+    return pcs_decode_internal(
+        eng, vis, text_32x256_dev, pad_mask_32_dev, score_threshold, max_dets,
+        out_boxes_xyxy_norm_host, out_scores_host, nullptr, out_masks_288_dev, out_num_dets, stream);
 }
 
 }  // extern "C"

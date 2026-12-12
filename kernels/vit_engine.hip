@@ -67,8 +67,15 @@ struct HaloSamVisionEngine {
     __half* qkv_buf = nullptr;      // [5184, 3072]
     __half* attn_out = nullptr;     // [5184, 1024]
     __half* fc1_buf = nullptr;      // [5184, 4736]
-    uint8_t* qa_buf = nullptr;      // [5184, 4736 / 2]
-    __half* sa_buf = nullptr;       // [5184, 4736 / 64]
+    uint8_t* qa_buf = nullptr;      // [5184, 1024 / 2]
+    __half* sa_buf = nullptr;       // [5184, 1024 / 64]
+    uint8_t* qa_fc1_buf = nullptr;  // [5184, 4736 / 2]
+    __half* sa_fc1_buf = nullptr;   // [5184, 4736 / 64]
+
+    hipStream_t cap_stream = nullptr;
+    hipGraphExec_t trunk_graph_exec = nullptr;
+    bool trunk_graph_tried = false;
+    int trunk_calls = 0;
 
     __half* trunk_chw = nullptr;    // [1024, 72, 72]
     __half* fpn_tmp_a = nullptr;    // up to [512, 144, 144] -> ~21 MB
@@ -88,6 +95,8 @@ struct HaloSamVisionEngine {
     }
 
     ~HaloSamVisionEngine() {
+        if (trunk_graph_exec) (void)hipGraphExecDestroy(trunk_graph_exec);
+        if (cap_stream) (void)hipStreamDestroy(cap_stream);
         for (void* p : owned_allocs) {
             (void)hipFree(p);
         }
@@ -199,6 +208,71 @@ void run_neck(
                             out[2], eng->conv3_ws, 256, 256, 72, 72, stream);
 }
 
+static void run_vit_trunk(HaloSamVisionEngine* eng, hipStream_t stream) {
+    for (int i = 0; i < 32; ++i) {
+        const BlockWeights& bw = eng->blocks[i];
+        int win_sz = bw.is_global ? 0 : 24;
+
+        if (bw.is_quant) {
+            halo_fused_layernorm_wht64_q4(
+                eng->x_tokens, bw.norm1_w, bw.norm1_b,
+                eng->qa_buf, eng->sa_buf, 5184, 1024, 1e-5f, stream);
+            halo_w4a4_convrot_gemm_f16(
+                eng->qa_buf, eng->sa_buf, bw.qkv.qw_swiz, bw.qkv.sw,
+                bw.qkv.bias, nullptr, eng->qkv_buf, 5184, 3072, 1024, stream);
+            halo_apply_rope_qk_inplace_f16(
+                eng->qkv_buf, bw.freqs_cis, 72, 72, 16, 64, win_sz, stream);
+            halo_flash_attn_preroped_wht64_q4_f16(
+                eng->qkv_buf, eng->qa_buf, eng->sa_buf, 72, 72, 16, 64, win_sz, stream);
+            halo_w4a4_convrot_gemm_f16(
+                eng->qa_buf, eng->sa_buf, bw.proj.qw_swiz, bw.proj.sw,
+                bw.proj.bias, eng->x_tokens, eng->x_tokens, 5184, 1024, 1024, stream);
+
+            halo_fused_layernorm_wht64_q4(
+                eng->x_tokens, bw.norm2_w, bw.norm2_b,
+                eng->qa_buf, eng->sa_buf, 5184, 1024, 1e-5f, stream);
+            halo_w4a4_convrot_gemm_gelu_wht64_q4(
+                eng->qa_buf, eng->sa_buf, bw.fc1.qw_swiz, bw.fc1.sw,
+                bw.fc1.bias, eng->qa_fc1_buf, eng->sa_fc1_buf, 5184, 4736, 1024, stream);
+            halo_w4a4_convrot_gemm_f16(
+                eng->qa_fc1_buf, eng->sa_fc1_buf, bw.fc2.qw_swiz, bw.fc2.sw,
+                bw.fc2.bias, eng->x_tokens, eng->x_tokens, 5184, 1024, 4736, stream);
+        } else {
+            halo_layernorm_fp16(
+                eng->x_tokens, bw.norm1_w, bw.norm1_b,
+                eng->norm_fp16, 5184, 1024, 1e-5f, stream);
+            halo_fp16_gemm_bias_res(
+                eng->norm_fp16, bw.qkv.w_fp16, bw.qkv.bias, nullptr,
+                eng->qkv_buf, 5184, 3072, 1024, stream);
+            halo_apply_rope_qk_inplace_f16(
+                eng->qkv_buf, bw.freqs_cis, 72, 72, 16, 64, win_sz, stream);
+            halo_flash_attn_preroped_f16(
+                eng->qkv_buf, eng->attn_out, 72, 72, 16, 64, win_sz, stream);
+            halo_fp16_gemm_bias_res(
+                eng->attn_out, bw.proj.w_fp16, bw.proj.bias, eng->x_tokens,
+                eng->norm_fp16, 5184, 1024, 1024, stream);
+            HIP_CHECK(hipMemcpyAsync(
+                eng->x_tokens, eng->norm_fp16, 5184ULL * 1024 * sizeof(__half),
+                hipMemcpyDeviceToDevice, stream));
+
+            halo_layernorm_fp16(
+                eng->x_tokens, bw.norm2_w, bw.norm2_b,
+                eng->norm_fp16, 5184, 1024, 1e-5f, stream);
+            halo_fp16_gemm_bias_res(
+                eng->norm_fp16, bw.fc1.w_fp16, bw.fc1.bias, nullptr,
+                eng->fc1_buf, 5184, 4736, 1024, stream);
+            halo_gelu_fp16(eng->fc1_buf, eng->fc1_buf, 5184 * 4736, stream);
+            halo_fp16_gemm_bias_res(
+                eng->fc1_buf, bw.fc2.w_fp16, bw.fc2.bias, eng->x_tokens,
+                eng->norm_fp16, 5184, 1024, 4736, stream);
+            HIP_CHECK(hipMemcpyAsync(
+                eng->x_tokens, eng->norm_fp16, 5184ULL * 1024 * sizeof(__half),
+                hipMemcpyDeviceToDevice, stream));
+        }
+    }
+    halo_transpose_hwc_to_chw_f16(eng->x_tokens, eng->trunk_chw, 5184, 1024, stream);
+}
+
 }  // namespace
 
 extern "C" {
@@ -254,10 +328,14 @@ HaloSamVisionEngine* halo_vision_create(const char* vision_safetensors_path, int
     eng->x_tokens  = eng->gpu_alloc<__half>(5184ULL * 1024);
     eng->norm_fp16 = eng->gpu_alloc<__half>(5184ULL * 1024);
     eng->qkv_buf   = eng->gpu_alloc<__half>(5184ULL * 3072);
-    eng->attn_out  = eng->gpu_alloc<__half>(5184ULL * 1024);
-    eng->fc1_buf   = eng->gpu_alloc<__half>(5184ULL * 4736);
-    eng->qa_buf    = eng->gpu_alloc<uint8_t>(5184ULL * (4736 / 2));
-    eng->sa_buf    = eng->gpu_alloc<__half>(5184ULL * (4736 / 64));
+    if (eng->is_hybrid) {
+        eng->fc1_buf = eng->gpu_alloc<__half>(5184ULL * 4736);
+        eng->attn_out = eng->gpu_alloc<__half>(5184ULL * 1024);
+    }
+    eng->qa_buf     = eng->gpu_alloc<uint8_t>(5184ULL * (1024 / 2));
+    eng->sa_buf     = eng->gpu_alloc<__half>(5184ULL * (1024 / 64));
+    eng->qa_fc1_buf = eng->gpu_alloc<uint8_t>(5184ULL * (4736 / 2));
+    eng->sa_fc1_buf = eng->gpu_alloc<__half>(5184ULL * (4736 / 64));
 
     eng->trunk_chw = eng->gpu_alloc<__half>(1024ULL * 72 * 72);
     eng->fpn_tmp_a = eng->gpu_alloc<__half>(256ULL * 288 * 288);
@@ -313,72 +391,33 @@ int halo_vision_encode_rgb_u8(
     halo_layernorm_fp16(eng->norm_fp16, eng->ln_pre_w, eng->ln_pre_b,
                         eng->x_tokens, 5184, 1024, 1e-5f, stream);
 
-    // 3. 32 ViT-H/14 blocks
-    for (int i = 0; i < 32; ++i) {
-        const BlockWeights& bw = eng->blocks[i];
-        int win_sz = bw.is_global ? 0 : 24;
-
-        if (bw.is_quant) {
-            halo_fused_layernorm_wht64_q4(
-                eng->x_tokens, bw.norm1_w, bw.norm1_b,
-                eng->qa_buf, eng->sa_buf, 5184, 1024, 1e-5f, stream);
-            halo_w4a4_convrot_gemm_f16(
-                eng->qa_buf, eng->sa_buf, bw.qkv.qw_swiz, bw.qkv.sw,
-                bw.qkv.bias, nullptr, eng->qkv_buf, 5184, 3072, 1024, stream);
-            halo_rope_flash_attn_f16(
-                eng->qkv_buf, bw.freqs_cis, eng->attn_out, 72, 72, 16, 64, win_sz, stream);
-            halo_fused_wht64_q4(
-                eng->attn_out, eng->qa_buf, eng->sa_buf, 5184, 1024, stream);
-            // proj + residual into x_tokens (safe because qa_buf is already separate from x_tokens!)
-            halo_w4a4_convrot_gemm_f16(
-                eng->qa_buf, eng->sa_buf, bw.proj.qw_swiz, bw.proj.sw,
-                bw.proj.bias, eng->x_tokens, eng->x_tokens, 5184, 1024, 1024, stream);
-
-            halo_fused_layernorm_wht64_q4(
-                eng->x_tokens, bw.norm2_w, bw.norm2_b,
-                eng->qa_buf, eng->sa_buf, 5184, 1024, 1e-5f, stream);
-            halo_w4a4_convrot_gemm_f16(
-                eng->qa_buf, eng->sa_buf, bw.fc1.qw_swiz, bw.fc1.sw,
-                bw.fc1.bias, nullptr, eng->fc1_buf, 5184, 4736, 1024, stream);
-            halo_fused_gelu_wht64_q4(
-                eng->fc1_buf, eng->qa_buf, eng->sa_buf, 5184, 4736, stream);
-            halo_w4a4_convrot_gemm_f16(
-                eng->qa_buf, eng->sa_buf, bw.fc2.qw_swiz, bw.fc2.sw,
-                bw.fc2.bias, eng->x_tokens, eng->x_tokens, 5184, 1024, 4736, stream);
-        } else {
-            halo_layernorm_fp16(
-                eng->x_tokens, bw.norm1_w, bw.norm1_b,
-                eng->norm_fp16, 5184, 1024, 1e-5f, stream);
-            halo_fp16_gemm_bias_res(
-                eng->norm_fp16, bw.qkv.w_fp16, bw.qkv.bias, nullptr,
-                eng->qkv_buf, 5184, 3072, 1024, stream);
-            halo_rope_flash_attn_f16(
-                eng->qkv_buf, bw.freqs_cis, eng->attn_out, 72, 72, 16, 64, win_sz, stream);
-            halo_fp16_gemm_bias_res(
-                eng->attn_out, bw.proj.w_fp16, bw.proj.bias, eng->x_tokens,
-                eng->norm_fp16, 5184, 1024, 1024, stream);
-            HIP_CHECK(hipMemcpyAsync(
-                eng->x_tokens, eng->norm_fp16, 5184ULL * 1024 * sizeof(__half),
-                hipMemcpyDeviceToDevice, stream));
-
-            halo_layernorm_fp16(
-                eng->x_tokens, bw.norm2_w, bw.norm2_b,
-                eng->norm_fp16, 5184, 1024, 1e-5f, stream);
-            halo_fp16_gemm_bias_res(
-                eng->norm_fp16, bw.fc1.w_fp16, bw.fc1.bias, nullptr,
-                eng->fc1_buf, 5184, 4736, 1024, stream);
-            halo_gelu_fp16(eng->fc1_buf, eng->fc1_buf, 5184 * 4736, stream);
-            halo_fp16_gemm_bias_res(
-                eng->fc1_buf, bw.fc2.w_fp16, bw.fc2.bias, eng->x_tokens,
-                eng->norm_fp16, 5184, 1024, 4736, stream);
-            HIP_CHECK(hipMemcpyAsync(
-                eng->x_tokens, eng->norm_fp16, 5184ULL * 1024 * sizeof(__half),
-                hipMemcpyDeviceToDevice, stream));
+    // 3 + 4. 32 ViT-H/14 blocks + [72, 72, 1024] -> [1024, 72, 72] (HIP Graph captured after warmup pass)
+    if (eng->trunk_graph_exec) {
+        HIP_CHECK(hipGraphLaunch(eng->trunk_graph_exec, stream));
+    } else if (eng->trunk_calls >= 1 && !eng->trunk_graph_tried) {
+        eng->trunk_graph_tried = true;
+        HIP_CHECK(hipStreamSynchronize(stream));
+        if (hipStreamCreateWithFlags(&eng->cap_stream, hipStreamNonBlocking) == hipSuccess) {
+            hipGraph_t graph = nullptr;
+            if (hipStreamBeginCapture(eng->cap_stream, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                run_vit_trunk(eng, eng->cap_stream);
+                if (hipStreamEndCapture(eng->cap_stream, &graph) == hipSuccess && graph != nullptr) {
+                    if (hipGraphInstantiate(&eng->trunk_graph_exec, graph, nullptr, nullptr, 0) != hipSuccess) {
+                        eng->trunk_graph_exec = nullptr;
+                    }
+                    (void)hipGraphDestroy(graph);
+                }
+            }
         }
+        if (eng->trunk_graph_exec) {
+            HIP_CHECK(hipGraphLaunch(eng->trunk_graph_exec, stream));
+        } else {
+            run_vit_trunk(eng, stream);
+        }
+    } else {
+        run_vit_trunk(eng, stream);
     }
-
-    // 4. [72, 72, 1024] -> [1024, 72, 72]
-    halo_transpose_hwc_to_chw_f16(eng->x_tokens, eng->trunk_chw, 5184, 1024, stream);
+    ++eng->trunk_calls;
 
     // 5. FPN Necks
     if (need_pcs) {

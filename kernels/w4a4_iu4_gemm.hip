@@ -37,7 +37,7 @@ __global__ void swizzle_w4_weights_kernel(
     }
 }
 
-template <int BM, int BN, int WM_WARPS, int WN_WARPS>
+template <int BM, int BN, int WM_WARPS, int WN_WARPS, bool FUSE_GELU_WHT64_Q4 = false>
 __global__ __launch_bounds__(WM_WARPS * WN_WARPS * 32)
 void w4a4_convrot_gemm_kernel(
     const uint8_t* __restrict__ qa_rm,
@@ -47,6 +47,8 @@ void w4a4_convrot_gemm_kernel(
     const __half* __restrict__ bias,
     const __half* __restrict__ residual,
     __half* __restrict__ y_out,
+    uint8_t* __restrict__ qa_out,
+    __half* __restrict__ sa_out,
     int M, int N, int K) {
     constexpr int NUM_WARPS = WM_WARPS * WN_WARPS;
     constexpr int THREADS = NUM_WARPS * 32;
@@ -63,8 +65,21 @@ void w4a4_convrot_gemm_kernel(
     const int warp_m = warp_id / WN_WARPS;
     const int warp_n = warp_id % WN_WARPS;
 
-    const int m0 = blockIdx.y * BM;
-    const int n0 = blockIdx.x * BN;
+    // 32 MB MALL/L2 block swizzling (GROUP_M = 8)
+    const int tiles_m = (M + BM - 1) / BM;
+    const int tiles_n = (N + BN - 1) / BN;
+    constexpr int GROUP_M = 8;
+    const int width_in_m = GROUP_M * tiles_n;
+    const int linear_id = blockIdx.y * tiles_n + blockIdx.x;
+    const int group_id = linear_id / width_in_m;
+    const int first_pid_m = group_id * GROUP_M;
+    const int group_size_m = min(tiles_m - first_pid_m, GROUP_M);
+    const int in_group_id = linear_id % width_in_m;
+    const int pid_m = first_pid_m + (in_group_id % group_size_m);
+    const int pid_n = in_group_id / group_size_m;
+
+    const int m0 = pid_m * BM;
+    const int n0 = pid_n * BN;
     const int num_groups = K >> 6;
     const int half_k = K >> 1;
 
@@ -176,23 +191,19 @@ void w4a4_convrot_gemm_kernel(
         #pragma unroll
         for (int k_sub = 0; k_sub < 4; ++k_sub) {
             i32x2 a_frag[TM];
-            i32x2 b_frag[TN];
             #pragma unroll
             for (int i = 0; i < TM; ++i) {
-                int r = wm_base + i * 16 + lane_m16;
-                a_frag[i] = *reinterpret_cast<const i32x2*>(&lds_A[st][r * LDS_ROW_U32 + k_sub * 2]);
+                int r_a = wm_base + i * 16 + lane_m16;
+                a_frag[i] = *reinterpret_cast<const i32x2*>(&lds_A[st][r_a * LDS_ROW_U32 + k_sub * 2]);
             }
             #pragma unroll
             for (int j = 0; j < TN; ++j) {
-                int r = wn_base + j * 16 + lane_m16;
-                b_frag[j] = *reinterpret_cast<const i32x2*>(&lds_B[st][r * LDS_ROW_U32 + k_sub * 2]);
-            }
-            #pragma unroll
-            for (int i = 0; i < TM; ++i) {
+                int r_b = wn_base + j * 16 + lane_m16;
+                i32x2 b_frag = *reinterpret_cast<const i32x2*>(&lds_B[st][r_b * LDS_ROW_U32 + k_sub * 2]);
                 #pragma unroll
-                for (int j = 0; j < TN; ++j) {
+                for (int i = 0; i < TM; ++i) {
                     acc_i32[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(
-                        true, a_frag[i], true, b_frag[j], acc_i32[i][j], false);
+                        true, a_frag[i], true, b_frag, acc_i32[i][j], false);
                 }
             }
         }
@@ -220,23 +231,106 @@ void w4a4_convrot_gemm_kernel(
         }
     }
 
-    #pragma unroll
-    for (int j = 0; j < TN; ++j) {
-        int gn = n0 + wn_base + j * 16 + lane_m16;
-        if (gn >= N) continue;
-        float b_val = (bias != nullptr) ? __half2float(bias[gn]) : 0.f;
+    if constexpr (FUSE_GELU_WHT64_Q4) {
+        static_assert(WARP_N == 64 && TN == 4, "FUSE_GELU_WHT64_Q4 requires WARP_N == 64");
+        const int g_out = (n0 + wn_base) >> 6;
+        float b_lane[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int gn = n0 + wn_base + j * 16 + lane_m16;
+            b_lane[j] = (bias != nullptr && gn < N) ? __half2float(bias[gn]) : 0.f;
+        }
         #pragma unroll
         for (int i = 0; i < TM; ++i) {
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 int gm = m0 + wm_base + i * 16 + half_id + r * 2;
-                if (gm < M) {
-                    size_t out_idx = static_cast<size_t>(gm) * N + gn;
-                    float v = acc_f32[i][j][r] + b_val;
-                    if (residual != nullptr) {
-                        v += __half2float(residual[out_idx]);
+                float x0 = __half2float(__float2half(acc_f32[i][0][r] + b_lane[0]));
+                float x1 = __half2float(__float2half(acc_f32[i][1][r] + b_lane[1]));
+                float x2 = __half2float(__float2half(acc_f32[i][2][r] + b_lane[2]));
+                float x3 = __half2float(__float2half(acc_f32[i][3][r] + b_lane[3]));
+
+                float v0 = 0.5f * x0 * (1.0f + erff(x0 * 0.7071067811865475f));
+                float v1 = 0.5f * x1 * (1.0f + erff(x1 * 0.7071067811865475f));
+                float v2 = 0.5f * x2 * (1.0f + erff(x2 * 0.7071067811865475f));
+                float v3 = 0.5f * x3 * (1.0f + erff(x3 * 0.7071067811865475f));
+
+                float a0 = v0 + v1;
+                float a1 = v0 - v1;
+                float a2 = v2 + v3;
+                float a3 = v2 - v3;
+                v0 = a0 + a2;
+                v2 = a0 - a2;
+                v1 = a1 + a3;
+                v3 = a1 - a3;
+
+                #pragma unroll
+                for (int delta = 1; delta <= 8; delta <<= 1) {
+                    bool upper = (lane_m16 & delta) != 0;
+                    float o0 = __shfl_xor(v0, delta, 32);
+                    float o1 = __shfl_xor(v1, delta, 32);
+                    float o2 = __shfl_xor(v2, delta, 32);
+                    float o3 = __shfl_xor(v3, delta, 32);
+                    v0 = upper ? (o0 - v0) : (v0 + o0);
+                    v1 = upper ? (o1 - v1) : (v1 + o1);
+                    v2 = upper ? (o2 - v2) : (v2 + o2);
+                    v3 = upper ? (o3 - v3) : (v3 + o3);
+                }
+                v0 *= 0.125f;
+                v1 *= 0.125f;
+                v2 *= 0.125f;
+                v3 *= 0.125f;
+
+                float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+                #pragma unroll
+                for (int delta = 8; delta >= 1; delta >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor(amax, delta, 32));
+                }
+                float scale = fmaxf(amax, 1e-8f) / 7.0f;
+                float inv_scale = 1.0f / scale;
+
+                int q0 = max(-8, min(7, static_cast<int>(rintf(v0 * inv_scale))));
+                int q1 = max(-8, min(7, static_cast<int>(rintf(v1 * inv_scale))));
+                int q2 = max(-8, min(7, static_cast<int>(rintf(v2 * inv_scale))));
+                int q3 = max(-8, min(7, static_cast<int>(rintf(v3 * inv_scale))));
+
+                int p0 = __shfl_xor(q0, 1, 32);
+                int p1 = __shfl_xor(q1, 1, 32);
+                int p2 = __shfl_xor(q2, 1, 32);
+                int p3 = __shfl_xor(q3, 1, 32);
+
+                if ((lane_m16 & 1) == 0 && gm < M) {
+                    int pair_col = lane_m16 >> 1;
+                    uint8_t* q_grp = qa_out + static_cast<size_t>(gm) * (N >> 1) + g_out * 32;
+                    q_grp[0 * 8 + pair_col] = static_cast<uint8_t>((q0 & 0x0F) | ((p0 & 0x0F) << 4));
+                    q_grp[1 * 8 + pair_col] = static_cast<uint8_t>((q1 & 0x0F) | ((p1 & 0x0F) << 4));
+                    q_grp[2 * 8 + pair_col] = static_cast<uint8_t>((q2 & 0x0F) | ((p2 & 0x0F) << 4));
+                    q_grp[3 * 8 + pair_col] = static_cast<uint8_t>((q3 & 0x0F) | ((p3 & 0x0F) << 4));
+                    if (lane_m16 == 0) {
+                        sa_out[static_cast<size_t>(gm) * (N >> 6) + g_out] = __float2half(scale);
                     }
-                    y_out[out_idx] = __float2half(v);
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            int gn = n0 + wn_base + j * 16 + lane_m16;
+            if (gn >= N) continue;
+            float b_val = (bias != nullptr) ? __half2float(bias[gn]) : 0.f;
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int gm = m0 + wm_base + i * 16 + half_id + r * 2;
+                    if (gm < M) {
+                        size_t out_idx = static_cast<size_t>(gm) * N + gn;
+                        float v = acc_f32[i][j][r] + b_val;
+                        if (residual != nullptr) {
+                            v += __half2float(residual[out_idx]);
+                        }
+                        y_out[out_idx] = __float2half(v);
+                    }
                 }
             }
         }
@@ -312,23 +406,46 @@ void halo_w4a4_convrot_gemm_f16(
         constexpr int BM = 128, BN = 128;
         dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
         hipLaunchKernelGGL(
-            (w4a4_convrot_gemm_kernel<BM, BN, 4, 2>),
+            (w4a4_convrot_gemm_kernel<BM, BN, 4, 2, false>),
             grid, dim3(256), 0, stream,
-            qa_rm, sa, qw_swizzled, sw, bias, residual, y_out, M, N, K);
+            qa_rm, sa, qw_swizzled, sw, bias, residual, y_out, nullptr, nullptr, M, N, K);
     } else if (N >= 2048 && (N % 128) == 0) {
         constexpr int BM = 64, BN = 128;
         dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
         hipLaunchKernelGGL(
-            (w4a4_convrot_gemm_kernel<BM, BN, 2, 4>),
+            (w4a4_convrot_gemm_kernel<BM, BN, 2, 4, false>),
             grid, dim3(256), 0, stream,
-            qa_rm, sa, qw_swizzled, sw, bias, residual, y_out, M, N, K);
+            qa_rm, sa, qw_swizzled, sw, bias, residual, y_out, nullptr, nullptr, M, N, K);
     } else {
         constexpr int BM = 64, BN = 64;
         dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
         hipLaunchKernelGGL(
-            (w4a4_convrot_gemm_kernel<BM, BN, 2, 2>),
+            (w4a4_convrot_gemm_kernel<BM, BN, 2, 2, false>),
             grid, dim3(128), 0, stream,
-            qa_rm, sa, qw_swizzled, sw, bias, residual, y_out, M, N, K);
+            qa_rm, sa, qw_swizzled, sw, bias, residual, y_out, nullptr, nullptr, M, N, K);
+    }
+}
+
+void halo_w4a4_convrot_gemm_gelu_wht64_q4(
+    const uint8_t* qa_rm, const __half* sa,
+    const uint8_t* qw_swizzled, const __half* sw,
+    const __half* bias,
+    uint8_t* qa_out, __half* sa_out,
+    int M, int N, int K, hipStream_t stream) {
+    if (M >= 128 && (N % 128) == 0) {
+        constexpr int BM = 128, BN = 128;
+        dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+        hipLaunchKernelGGL(
+            (w4a4_convrot_gemm_kernel<BM, BN, 4, 2, true>),
+            grid, dim3(256), 0, stream,
+            qa_rm, sa, qw_swizzled, sw, bias, nullptr, nullptr, qa_out, sa_out, M, N, K);
+    } else {
+        constexpr int BM = 64, BN = 64;
+        dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+        hipLaunchKernelGGL(
+            (w4a4_convrot_gemm_kernel<BM, BN, 2, 1, true>),
+            grid, dim3(64), 0, stream,
+            qa_rm, sa, qw_swizzled, sw, bias, nullptr, nullptr, qa_out, sa_out, M, N, K);
     }
 }
 

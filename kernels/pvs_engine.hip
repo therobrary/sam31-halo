@@ -112,6 +112,32 @@ __global__ void copy_toks_kernel(const __half* __restrict__ src, __half* __restr
     if (idx < count) dst[idx] = src[idx];
 }
 
+__global__ void pvs_stability_0_kernel(const float* __restrict__ m0, int* __restrict__ out_counts) {
+    __shared__ int s_i[256], s_u[256];
+    int tid = threadIdx.x;
+    int li = 0, lu = 0;
+    constexpr int PIX = 288 * 288;
+    for (int p = tid; p < PIX; p += 256) {
+        float v = m0[p];
+        if (v > 0.05f) ++li;
+        if (v > -0.05f) ++lu;
+    }
+    s_i[tid] = li;
+    s_u[tid] = lu;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_i[tid] += s_i[tid + s];
+            s_u[tid] += s_u[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_counts[0] = s_i[0];
+        out_counts[1] = s_u[0];
+    }
+}
+
 // Persistent lazy buffer for zero-malloc postprocessing
 struct PostprocWorkspace {
     std::mutex mu;
@@ -213,6 +239,7 @@ struct HaloSamPvsEngine {
     __half* iou_hid2 = nullptr;        // [256]
     __half* iou_out = nullptr;         // [4]
     float* masks_out_dev = nullptr;    // [4, 288, 288]
+    int* stab_counts_dev = nullptr;    // [2]
 
     ~HaloSamPvsEngine() {
         for (void* p : owned) (void)hipFree(p);
@@ -399,6 +426,7 @@ HaloSamPvsEngine* halo_pvs_create(const char* pvs_safetensors_path, int verbose)
     eng->iou_hid2     = static_cast<__half*>(alloc_gpu(256 * sizeof(__half)));
     eng->iou_out      = static_cast<__half*>(alloc_gpu(4 * sizeof(__half)));
     eng->masks_out_dev = static_cast<float*>(alloc_gpu(4ULL * 288 * 288 * sizeof(float)));
+    eng->stab_counts_dev = static_cast<int*>(alloc_gpu(2 * sizeof(int)));
 
     if (verbose) {
         printf("HaloSamPvsEngine loaded %s\n", pvs_safetensors_path);
@@ -439,7 +467,9 @@ int halo_pvs_prepare_image(
     return 0;
 }
 
-int halo_pvs_decode(
+}  // extern "C"
+
+static int pvs_decode_internal(
     HaloSamPvsEngine* eng,
     const HaloPvsImageCache* cache,
     const float* points_xy_norm,
@@ -448,7 +478,9 @@ int halo_pvs_decode(
     const float* box_xyxy_norm,
     const float* mask_in_288_host,
     int multimask_output,
-    float* out_masks_288_host,
+    float* out_masks_288_host_opt,
+    const float** out_masks_288_dev_opt,
+    int* out_chosen_indices_host_opt,
     float* out_iou_scores_host,
     int* out_num_masks,
     hipStream_t stream) {
@@ -573,8 +605,45 @@ int halo_pvs_decode(
     run_mlp3_relu(eng->iou_head, eng->queries_a + 1 * 256, eng->iou_hid, eng->iou_hid2, eng->iou_out, 1, 4, stream);
 
     __half h_iou[4];
-    std::vector<float> all_masks(4ULL * 288 * 288);
     HIP_CHECK(hipMemcpyAsync(h_iou, eng->iou_out, 4 * sizeof(__half), hipMemcpyDeviceToHost, stream));
+
+    const size_t pix = 288ULL * 288;
+    if (out_masks_288_host_opt == nullptr && out_masks_288_dev_opt != nullptr) {
+        int stab_iu[2] = {1, 1};
+        if (!multimask_output) {
+            hipLaunchKernelGGL(pvs_stability_0_kernel, dim3(1), dim3(256), 0, stream,
+                               eng->masks_out_dev, eng->stab_counts_dev);
+            HIP_CHECK(hipMemcpyAsync(stab_iu, eng->stab_counts_dev, 2 * sizeof(int), hipMemcpyDeviceToHost, stream));
+        }
+        HIP_CHECK(hipStreamSynchronize(stream));
+        float iou_pred[4];
+        for (int i = 0; i < 4; ++i) {
+            iou_pred[i] = 1.0f / (1.0f + expf(-__half2float(h_iou[i])));
+        }
+        *out_masks_288_dev_opt = eng->masks_out_dev;
+        if (multimask_output) {
+            *out_num_masks = 3;
+            for (int i = 0; i < 3; ++i) {
+                out_iou_scores_host[i] = iou_pred[1 + i];
+                if (out_chosen_indices_host_opt) out_chosen_indices_host_opt[i] = 1 + i;
+            }
+        } else {
+            float stab0 = (stab_iu[1] > 0) ? (static_cast<float>(stab_iu[0]) / static_cast<float>(stab_iu[1])) : 1.0f;
+            int chosen = 0;
+            if (stab0 < 0.98f) {
+                chosen = 1;
+                for (int i = 2; i <= 3; ++i) {
+                    if (iou_pred[i] > iou_pred[chosen]) chosen = i;
+                }
+            }
+            *out_num_masks = 1;
+            out_iou_scores_host[0] = iou_pred[chosen];
+            if (out_chosen_indices_host_opt) out_chosen_indices_host_opt[0] = chosen;
+        }
+        return 0;
+    }
+
+    std::vector<float> all_masks(4ULL * 288 * 288);
     HIP_CHECK(hipMemcpyAsync(all_masks.data(), eng->masks_out_dev,
                              all_masks.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     HIP_CHECK(hipStreamSynchronize(stream));
@@ -585,12 +654,12 @@ int halo_pvs_decode(
         iou_pred[i] = 1.0f / (1.0f + expf(-x));
     }
 
-    const size_t pix = 288ULL * 288;
     if (multimask_output) {
         *out_num_masks = 3;
         for (int i = 0; i < 3; ++i) {
             out_iou_scores_host[i] = iou_pred[1 + i];
-            std::memcpy(out_masks_288_host + static_cast<size_t>(i) * pix,
+            if (out_chosen_indices_host_opt) out_chosen_indices_host_opt[i] = 1 + i;
+            std::memcpy(out_masks_288_host_opt + static_cast<size_t>(i) * pix,
                         all_masks.data() + static_cast<size_t>(1 + i) * pix,
                         pix * sizeof(float));
         }
@@ -612,11 +681,51 @@ int halo_pvs_decode(
         }
         *out_num_masks = 1;
         out_iou_scores_host[0] = iou_pred[chosen];
-        std::memcpy(out_masks_288_host,
+        if (out_chosen_indices_host_opt) out_chosen_indices_host_opt[0] = chosen;
+        std::memcpy(out_masks_288_host_opt,
                     all_masks.data() + static_cast<size_t>(chosen) * pix,
                     pix * sizeof(float));
     }
     return 0;
+}
+
+extern "C" {
+
+int halo_pvs_decode(
+    HaloSamPvsEngine* eng,
+    const HaloPvsImageCache* cache,
+    const float* points_xy_norm,
+    const int* point_labels,
+    int num_points,
+    const float* box_xyxy_norm,
+    const float* mask_in_288_host,
+    int multimask_output,
+    float* out_masks_288_host,
+    float* out_iou_scores_host,
+    int* out_num_masks,
+    hipStream_t stream) {
+    return pvs_decode_internal(
+        eng, cache, points_xy_norm, point_labels, num_points, box_xyxy_norm, mask_in_288_host,
+        multimask_output, out_masks_288_host, nullptr, nullptr, out_iou_scores_host, out_num_masks, stream);
+}
+
+int halo_pvs_decode_dev(
+    HaloSamPvsEngine* eng,
+    const HaloPvsImageCache* cache,
+    const float* points_xy_norm,
+    const int* point_labels,
+    int num_points,
+    const float* box_xyxy_norm,
+    const float* mask_in_288_host,
+    int multimask_output,
+    const float** out_masks_288_dev,
+    int* out_chosen_indices_host,
+    float* out_iou_scores_host,
+    int* out_num_masks,
+    hipStream_t stream) {
+    return pvs_decode_internal(
+        eng, cache, points_xy_norm, point_labels, num_points, box_xyxy_norm, mask_in_288_host,
+        multimask_output, nullptr, out_masks_288_dev, out_chosen_indices_host, out_iou_scores_host, out_num_masks, stream);
 }
 
 int halo_pvs_postprocess_mask(

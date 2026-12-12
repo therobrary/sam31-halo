@@ -24,7 +24,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 
 use crate::session::{
-    decode_rgb_u8, DetectParams, GpuRuntime, SegmentParams, SessionMode, SharedRuntime,
+    decode_rgb_u8, detect_oneshot_unlocked, detect_session_unlocked, segment_oneshot_unlocked,
+    segment_session_unlocked, DetectParams, GpuRuntime, SegmentParams, SessionMode, SharedRuntime,
 };
 
 #[derive(Serialize)]
@@ -38,26 +39,33 @@ fn api_err(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(ErrorBody { error: msg.into() }))
 }
 
+async fn run_task<F, T>(f: F) -> Result<T, ApiError>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Worker join error: {e}")))?
+        .map_err(|e| {
+            if e.contains("not found") {
+                api_err(StatusCode::NOT_FOUND, e)
+            } else {
+                api_err(StatusCode::BAD_REQUEST, e)
+            }
+        })
+}
+
 async fn run_gpu<F, T>(rt: SharedRuntime, f: F) -> Result<T, ApiError>
 where
     F: FnOnce(&mut GpuRuntime) -> Result<T, String> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    run_task(move || {
         let mut guard = rt.blocking_lock();
         f(&mut guard)
     })
     .await
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Worker join error: {e}")))?
-    .map_err(|e| {
-        if e.contains("not found") {
-            api_err(StatusCode::NOT_FOUND, e)
-        } else if e.contains("disabled") || e.contains("unavailable") {
-            api_err(StatusCode::BAD_REQUEST, e)
-        } else {
-            api_err(StatusCode::BAD_REQUEST, e)
-        }
-    })
 }
 
 async fn health(State(rt): State<SharedRuntime>) -> Result<Json<crate::session::HealthResponse>, ApiError> {
@@ -175,7 +183,7 @@ async fn segment_session(
     AxumPath(id): AxumPath<String>,
     Json(params): Json<SegmentParams>,
 ) -> Result<Json<crate::session::SegmentResponse>, ApiError> {
-    let resp = run_gpu(rt, move |g| g.segment_session(&id, &params)).await?;
+    let resp = run_task(move || segment_session_unlocked(&rt, &id, &params)).await?;
     Ok(Json(resp))
 }
 
@@ -196,7 +204,7 @@ async fn segment_oneshot(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Decode task failed: {e}")))?
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     let params = req.params;
-    let resp = run_gpu(rt, move |g| g.segment_oneshot(&rgb, w, h, &params)).await?;
+    let resp = run_task(move || segment_oneshot_unlocked(&rt, &rgb, w, h, &params)).await?;
     Ok(Json(resp))
 }
 
@@ -205,7 +213,7 @@ async fn detect_session(
     AxumPath(id): AxumPath<String>,
     Json(params): Json<DetectParams>,
 ) -> Result<Json<crate::session::DetectResponse>, ApiError> {
-    let resp = run_gpu(rt, move |g| g.detect_session(&id, &params)).await?;
+    let resp = run_task(move || detect_session_unlocked(&rt, &id, &params)).await?;
     Ok(Json(resp))
 }
 
@@ -226,7 +234,7 @@ async fn detect_oneshot(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Decode task failed: {e}")))?
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     let params = req.params;
-    let resp = run_gpu(rt, move |g| g.detect_oneshot(&rgb, w, h, &params)).await?;
+    let resp = run_task(move || detect_oneshot_unlocked(&rt, &rgb, w, h, &params)).await?;
     Ok(Json(resp))
 }
 
@@ -337,7 +345,8 @@ async fn handle_ws(socket: WebSocket, rt: SharedRuntime) {
                     WsClientMsg::Segment { session_id, params } => {
                         match session_id.or_else(|| current_session_id.clone()) {
                             Some(sid) => {
-                                match run_gpu(rt.clone(), move |g| g.segment_session(&sid, &params)).await {
+                                let rt_c = rt.clone();
+                                match run_task(move || segment_session_unlocked(&rt_c, &sid, &params)).await {
                                     Ok(resp) => {
                                         let mut v = serde_json::to_value(resp).unwrap();
                                         v["type"] = serde_json::json!("segment");
@@ -352,7 +361,8 @@ async fn handle_ws(socket: WebSocket, rt: SharedRuntime) {
                     WsClientMsg::Detect { session_id, params } => {
                         match session_id.or_else(|| current_session_id.clone()) {
                             Some(sid) => {
-                                match run_gpu(rt.clone(), move |g| g.detect_session(&sid, &params)).await {
+                                let rt_c = rt.clone();
+                                match run_task(move || detect_session_unlocked(&rt_c, &sid, &params)).await {
                                     Ok(resp) => {
                                         let mut v = serde_json::to_value(resp).unwrap();
                                         v["type"] = serde_json::json!("detect");

@@ -12,6 +12,7 @@ typedef struct HaloSamVisionEngine HaloSamVisionEngine;
 typedef struct HaloSamPvsEngine HaloSamPvsEngine;
 typedef struct HaloPvsImageCache HaloPvsImageCache;
 typedef struct HaloSamPcsEngine HaloSamPcsEngine;
+typedef struct HaloGfCache HaloGfCache;
 
 // --- Device Memory & Stream Helpers ---
 void* halo_dev_malloc(size_t bytes);
@@ -72,6 +73,16 @@ void halo_w4a4_convrot_gemm_f16(
     __half* y_out,              // [M, N]
     int M, int N, int K, hipStream_t stream);
 
+void halo_w4a4_convrot_gemm_gelu_wht64_q4(
+    const uint8_t* qa_rm,       // [M, K/2]
+    const __half* sa,           // [M, K/64]
+    const uint8_t* qw_swizzled, // [N, K/2]
+    const __half* sw,           // [N, K/64]
+    const __half* bias,         // [N] or nullptr
+    uint8_t* qa_out,            // [M, N/2]
+    __half* sa_out,             // [M, N/64]
+    int M, int N, int K, hipStream_t stream);
+
 // FP16 GEMM wrapper via hipBLASLt with optional bias & residual add
 void halo_fp16_gemm_init(void);
 void halo_fp16_gemm_shutdown(void);
@@ -88,6 +99,22 @@ void halo_rope_flash_attn_f16(
     const __half* qkv,          // [H*W, 3*E] = [5184, 3072]
     const float* freqs_cis,     // [seq_len, D/2, 2] real/imag (window: 576, global: 5184)
     __half* out,                // [H*W, E] = [5184, 1024]
+    int H, int W, int num_heads, int head_dim, int window_size, hipStream_t stream);
+
+void halo_apply_rope_qk_inplace_f16(
+    __half* qkv,                // [H*W, 3*E] modified in place (Q and K)
+    const float* freqs_cis,     // [seq_len, D/2, 2]
+    int H, int W, int num_heads, int head_dim, int window_size, hipStream_t stream);
+
+void halo_flash_attn_preroped_f16(
+    const __half* qkv_roped,    // [H*W, 3*E]
+    __half* out,                // [H*W, E]
+    int H, int W, int num_heads, int head_dim, int window_size, hipStream_t stream);
+
+void halo_flash_attn_preroped_wht64_q4_f16(
+    const __half* qkv_roped,    // [H*W, 3*E]
+    uint8_t* qa_out,            // [H*W, E/2]
+    __half* sa_out,             // [H*W, E/64]
     int H, int W, int num_heads, int head_dim, int window_size, hipStream_t stream);
 
 // --- Kernel 4: Vision Ops (Resize/Crop, PatchEmbed, FPN, Guided Filter) ---
@@ -137,6 +164,25 @@ void halo_fast_guided_filter_u8(
     float* refined_logits, float* workspace,
     int W, int H, int radius, float eps, hipStream_t stream);
 
+HaloGfCache* halo_gf_cache_create(void);
+void halo_gf_cache_destroy(HaloGfCache* cache);
+void halo_postprocess_mask_dev_crop(
+    const float* mask_288_dev,
+    HaloGfCache* gf_cache_opt,
+    const uint8_t* rgb_dev,
+    int orig_w, int orig_h,
+    int use_guided_filter, int gf_radius, float gf_eps,
+    float threshold,
+    uint8_t* out_crop_u8_host,
+    int* out_box_xyxy,  // [x0, y0, x1, y1], empty => all 0
+    hipStream_t stream);
+void halo_upsample_288_threshold_dev_crop(
+    const float* mask_288_dev,
+    int crop_w, int crop_h,
+    float threshold,
+    uint8_t* out_crop_u8_host,
+    hipStream_t stream);
+
 // --- End-to-End ViT-H/14 + Dual-FPN Vision Engine ---
 typedef struct {
     __half* pcs_fpn[3];   // [256, 288, 288], [256, 144, 144], [256, 72, 72]
@@ -160,6 +206,12 @@ void halo_mha_f16(
     const __half* Q, const __half* K, const __half* V, __half* Out,
     int Sq, int Sk, int H, int D, float scale, int causal,
     const uint8_t* key_pad_mask, const float* attn_bias_f32, hipStream_t stream);
+
+void halo_mha_f16_sep_rpb(
+    const __half* Q, const __half* K, const __half* V, __half* Out,
+    int Sq, int Sk, int H, int D, float scale,
+    const __half* rpb_y, const __half* rpb_x,
+    int rpb_q_offset, int grid_h, int grid_w, hipStream_t stream);
 
 void halo_conv2d_2x2_s2_f16(
     const float* x_f32_opt, const __half* x_f16_opt,
@@ -218,6 +270,20 @@ int halo_pvs_postprocess_mask(
     float threshold,
     uint8_t* out_mask_u8_host,
     hipStream_t stream);
+int halo_pvs_decode_dev(
+    HaloSamPvsEngine* eng,
+    const HaloPvsImageCache* cache,
+    const float* points_xy_norm,
+    const int* point_labels,
+    int num_points,
+    const float* box_xyxy_norm,
+    const float* mask_in_288_host,
+    int multimask_output,
+    const float** out_masks_288_dev,
+    int* out_chosen_indices_host,
+    float* out_iou_scores_host,
+    int* out_num_masks,
+    hipStream_t stream);
 
 // --- Native HIP PCS Text-Prompt Engine (pcs_engine.hip) ---
 HaloSamPcsEngine* halo_pcs_create(const char* pcs_safetensors_path, int verbose);
@@ -238,6 +304,18 @@ int halo_pcs_decode(
     float* out_boxes_xyxy_norm_host,
     float* out_scores_host,
     float* out_masks_288_host,
+    int* out_num_dets,
+    hipStream_t stream);
+int halo_pcs_decode_dev(
+    HaloSamPcsEngine* eng,
+    const HaloVisionOutputs* vis,
+    const __half* text_32x256_dev,
+    const uint8_t* pad_mask_32_dev,
+    float score_threshold,
+    int max_dets,
+    float* out_boxes_xyxy_norm_host,
+    float* out_scores_host,
+    const float** out_masks_288_dev,
     int* out_num_dets,
     hipStream_t stream);
 

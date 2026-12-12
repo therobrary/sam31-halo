@@ -32,7 +32,7 @@ __device__ __forceinline__ float half_wave_sum(float v) {
 }
 
 // Path A: RDNA 3.5 WMMA f16_w32 FlashAttention-2 for D_HEAD in {32, 64}, Sq >= 64, Sk >= 64
-template <int D_HEAD>
+template <int D_HEAD, bool HAS_SEP_RPB>
 __global__ __launch_bounds__(128)
 void mha_wmma_f16_kernel(
     const __half* __restrict__ Q,
@@ -41,9 +41,15 @@ void mha_wmma_f16_kernel(
     __half* __restrict__ Out,
     int Sq, int Sk, int H, float scale, int causal,
     const uint8_t* __restrict__ key_pad_mask,
-    const float* __restrict__ attn_bias_f32) {
+    const float* __restrict__ attn_bias_f32,
+    const __half* __restrict__ rpb_y,
+    const __half* __restrict__ rpb_x,
+    int rpb_q_offset, int grid_h, int grid_w) {
     constexpr int D_TILES = D_HEAD / 16;
     constexpr int LDS_PAD_K = D_HEAD + 4;
+    constexpr int D_U4 = D_HEAD / 8;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scale_log2 = scale * LOG2E;
 
     const int q_blk = blockIdx.x;
     const int head = blockIdx.y;
@@ -58,12 +64,18 @@ void mha_wmma_f16_kernel(
     const int q_row_init = q_blk * WMHA_BR + warp_id * 16 + lane_m16;
     f16x16 q_frag[D_TILES];
     if (q_row_init < Sq) {
-        const __half* q_ptr = Q + static_cast<size_t>(q_row_init) * E + head * D_HEAD;
+        const uint4* q_u4 = reinterpret_cast<const uint4*>(
+            Q + static_cast<size_t>(q_row_init) * E + head * D_HEAD);
         #pragma unroll
         for (int c = 0; c < D_TILES; ++c) {
+            uint4 u0 = q_u4[2 * c + 0];
+            uint4 u1 = q_u4[2 * c + 1];
+            const _Float16* h0 = reinterpret_cast<const _Float16*>(&u0);
+            const _Float16* h1 = reinterpret_cast<const _Float16*>(&u1);
             #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                q_frag[c][d] = static_cast<_Float16>(q_ptr[c * 16 + d]);
+            for (int d = 0; d < 8; ++d) {
+                q_frag[c][d] = h0[d];
+                q_frag[c][8 + d] = h1[d];
             }
         }
     } else {
@@ -99,21 +111,41 @@ void mha_wmma_f16_kernel(
         const int kv_local = tid >> 1;  // 0..63
         const int half_row = tid & 1;   // 0 or 1
         const int k_global = kv_blk * WMHA_BC + kv_local;
+        constexpr int U4_PER_HALF = D_U4 / 2;
 
         if (k_global < Sk) {
-            const __half* k_ptr = K + static_cast<size_t>(k_global) * E + head * D_HEAD;
-            const __half* v_ptr = V + static_cast<size_t>(k_global) * E + head * D_HEAD;
-            for (int dc = half_row; dc < D_HEAD; dc += 2) {
-                lds_K[kv_local][dc]  = static_cast<_Float16>(k_ptr[dc]);
-                lds_VT[dc][kv_local] = static_cast<_Float16>(v_ptr[dc]);
+            const uint4* k_u4 = reinterpret_cast<const uint4*>(
+                K + static_cast<size_t>(k_global) * E + head * D_HEAD);
+            const uint4* v_u4 = reinterpret_cast<const uint4*>(
+                V + static_cast<size_t>(k_global) * E + head * D_HEAD);
+            #pragma unroll
+            for (int t = 0; t < U4_PER_HALF; ++t) {
+                int u4_idx = half_row * U4_PER_HALF + t;
+                uint4 ku = k_u4[u4_idx];
+                uint4 vu = v_u4[u4_idx];
+                uint2* k_lds_u2 = reinterpret_cast<uint2*>(&lds_K[kv_local][u4_idx * 8]);
+                k_lds_u2[0] = uint2{ku.x, ku.y};
+                k_lds_u2[1] = uint2{ku.z, ku.w};
+                const _Float16* vh = reinterpret_cast<const _Float16*>(&vu);
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    lds_VT[u4_idx * 8 + d][kv_local] = vh[d];
+                }
             }
             if (half_row == 0) {
                 lds_pad[kv_local] = (key_pad_mask != nullptr) ? key_pad_mask[k_global] : 0;
             }
         } else {
-            for (int dc = half_row; dc < D_HEAD; dc += 2) {
-                lds_K[kv_local][dc]  = static_cast<_Float16>(0.0f);
-                lds_VT[dc][kv_local] = static_cast<_Float16>(0.0f);
+            #pragma unroll
+            for (int t = 0; t < U4_PER_HALF; ++t) {
+                int u4_idx = half_row * U4_PER_HALF + t;
+                uint2* k_lds_u2 = reinterpret_cast<uint2*>(&lds_K[kv_local][u4_idx * 8]);
+                k_lds_u2[0] = uint2{0u, 0u};
+                k_lds_u2[1] = uint2{0u, 0u};
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    lds_VT[u4_idx * 8 + d][kv_local] = static_cast<_Float16>(0.0f);
+                }
             }
             if (half_row == 0) {
                 lds_pad[kv_local] = 1;
@@ -141,14 +173,23 @@ void mha_wmma_f16_kernel(
             int col_local = n_t * 16 + lane_m16;
             int col_global = kv_blk * WMHA_BC + col_local;
             bool col_base_ok = (col_global < Sk) && (lds_pad[col_local] == 0);
+            int ky = HAS_SEP_RPB ? (col_global / grid_w) : 0;
+            int kx = HAS_SEP_RPB ? (col_global % grid_w) : 0;
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 int row_global = q_blk * WMHA_BR + warp_id * 16 + half_id + r * 2;
                 bool ok = col_base_ok && (!causal || col_global <= row_global);
                 if (ok && row_global < Sq) {
-                    float s = s_acc[n_t][r] * scale;
-                    if (attn_bias_f32 != nullptr) {
-                        s += attn_bias_f32[bias_head_off + static_cast<size_t>(row_global) * Sk + col_global];
+                    float s = s_acc[n_t][r] * scale_log2;
+                    if (HAS_SEP_RPB) {
+                        if (row_global >= rpb_q_offset) {
+                            int q_rpb = row_global - rpb_q_offset;
+                            float bias = __half2float(rpb_y[(q_rpb * grid_h + ky) * H + head])
+                                       + __half2float(rpb_x[(q_rpb * grid_w + kx) * H + head]);
+                            s += bias * LOG2E;
+                        }
+                    } else if (attn_bias_f32 != nullptr) {
+                        s += attn_bias_f32[bias_head_off + static_cast<size_t>(row_global) * Sk + col_global] * LOG2E;
                     }
                     s_acc[n_t][r] = s;
                 } else {
@@ -162,17 +203,17 @@ void mha_wmma_f16_kernel(
             float m_loc = fmaxf(fmaxf(s_acc[0][r], s_acc[1][r]), fmaxf(s_acc[2][r], s_acc[3][r]));
             float m_blk = half_wave_max(m_loc);
             float m_new = fmaxf(m_row[r], m_blk);
-            float alpha = expf(m_row[r] - m_new);
+            float alpha = exp2f(m_row[r] - m_new);
 
             #pragma unroll
             for (int d = 0; d < D_TILES; ++d) {
                 o_acc[d][r] *= alpha;
             }
 
-            float p0 = expf(s_acc[0][r] - m_new);
-            float p1 = expf(s_acc[1][r] - m_new);
-            float p2 = expf(s_acc[2][r] - m_new);
-            float p3 = expf(s_acc[3][r] - m_new);
+            float p0 = exp2f(s_acc[0][r] - m_new);
+            float p1 = exp2f(s_acc[1][r] - m_new);
+            float p2 = exp2f(s_acc[2][r] - m_new);
+            float p3 = exp2f(s_acc[3][r] - m_new);
 
             l_row[r] = l_row[r] * alpha + half_wave_sum(p0 + p1 + p2 + p3);
             m_row[r] = m_new;
@@ -665,14 +706,16 @@ void halo_mha_f16(
     // Path A: WMMA f16_w32 FlashAttention-2
     if (Sq >= 64 && Sk >= 64 && D == 32) {
         dim3 grid((Sq + WMHA_BR - 1) / WMHA_BR, H);
-        hipLaunchKernelGGL((mha_wmma_f16_kernel<32>), grid, dim3(128), 0, stream,
-                           Q, K, V, Out, Sq, Sk, H, scale, causal, key_pad_mask, attn_bias_f32);
+        hipLaunchKernelGGL((mha_wmma_f16_kernel<32, false>), grid, dim3(128), 0, stream,
+                           Q, K, V, Out, Sq, Sk, H, scale, causal, key_pad_mask, attn_bias_f32,
+                           nullptr, nullptr, 0, 0, 0);
         return;
     }
     if (Sq >= 64 && Sk >= 64 && D == 64) {
         dim3 grid((Sq + WMHA_BR - 1) / WMHA_BR, H);
-        hipLaunchKernelGGL((mha_wmma_f16_kernel<64>), grid, dim3(128), 0, stream,
-                           Q, K, V, Out, Sq, Sk, H, scale, causal, key_pad_mask, attn_bias_f32);
+        hipLaunchKernelGGL((mha_wmma_f16_kernel<64, false>), grid, dim3(128), 0, stream,
+                           Q, K, V, Out, Sq, Sk, H, scale, causal, key_pad_mask, attn_bias_f32,
+                           nullptr, nullptr, 0, 0, 0);
         return;
     }
 
@@ -790,6 +833,24 @@ void halo_threshold_f32_to_u8(
     hipLaunchKernelGGL(
         threshold_f32_to_u8_kernel, dim3((n + 255) / 256), dim3(256), 0, stream,
         src, dst, n, threshold);
+}
+
+void halo_mha_f16_sep_rpb(
+    const __half* Q, const __half* K, const __half* V, __half* Out,
+    int Sq, int Sk, int H, int D, float scale,
+    const __half* rpb_y, const __half* rpb_x,
+    int rpb_q_offset, int grid_h, int grid_w, hipStream_t stream) {
+    if (Sq >= 64 && Sk >= 64 && D == 32) {
+        dim3 grid((Sq + WMHA_BR - 1) / WMHA_BR, H);
+        hipLaunchKernelGGL((mha_wmma_f16_kernel<32, true>), grid, dim3(128), 0, stream,
+                           Q, K, V, Out, Sq, Sk, H, scale, 0, nullptr, nullptr,
+                           rpb_y, rpb_x, rpb_q_offset, grid_h, grid_w);
+    } else if (Sq >= 64 && Sk >= 64 && D == 64) {
+        dim3 grid((Sq + WMHA_BR - 1) / WMHA_BR, H);
+        hipLaunchKernelGGL((mha_wmma_f16_kernel<64, true>), grid, dim3(128), 0, stream,
+                           Q, K, V, Out, Sq, Sk, H, scale, 0, nullptr, nullptr,
+                           rpb_y, rpb_x, rpb_q_offset, grid_h, grid_w);
+    }
 }
 
 }  // extern "C"

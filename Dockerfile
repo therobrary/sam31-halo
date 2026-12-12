@@ -17,7 +17,7 @@ COPY server/ server/
 ENV HALO_KERNELS_DIR=/build/kernels \
     HALO_ROCM_LIB=/usr/local/lib/python3.12/dist-packages/_rocm_sdk_devel/lib
 
-RUN cd server && cargo build --release
+RUN cd server && RUSTFLAGS="-C target-cpu=znver5" cargo build --release
 
 FROM rocm102-min:gfx1151
 

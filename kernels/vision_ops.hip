@@ -292,48 +292,47 @@ __global__ void unshuffle_dconv2x2_kernel(
     y_chw[idx] = __float2half(v);
 }
 
-// im2col 3x3 pad=1 for a strip of H_chunk rows starting at y_start
+// im2col 3x3 pad=1 for a strip of H_chunk rows starting at y_start (3D grid, zero integer div/mod)
 __global__ void im2col_3x3_strip_kernel(
     const __half* __restrict__ x_chw, __half* __restrict__ col_chw,
     int C_in, int H, int W, int y_start, int H_chunk) {
+    int dx = blockIdx.x * 32 + threadIdx.x;
+    int ly = blockIdx.y;
+    int ci = blockIdx.z;
+    if (dx >= W || ly >= H_chunk || ci >= C_in) return;
+
+    int dy = y_start + ly;
     int HW_strip = H_chunk * W;
-    int K_col = C_in * 9;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = K_col * HW_strip;
-    if (idx >= total) return;
+    int col_sp = ly * W + dx;
+    const __half* x_ch = x_chw + static_cast<size_t>(ci) * H * W;
+    const __half zero_h = __float2half(0.0f);
 
-    int k_idx = idx / HW_strip;
-    int sp = idx % HW_strip;
-    int dy = y_start + (sp / W);
-    int dx = sp % W;
-
-    int ci = k_idx / 9;
-    int k_rem = k_idx % 9;
-    int ky = k_rem / 3 - 1;
-    int kx = k_rem % 3 - 1;
-
-    int sy = dy + ky;
-    int sx = dx + kx;
-    __half val = (sy >= 0 && sy < H && sx >= 0 && sx < W)
-        ? x_chw[(static_cast<size_t>(ci) * H + sy) * W + sx]
-        : __float2half(0.0f);
-    col_chw[idx] = val;
+    #pragma unroll
+    for (int ky = -1; ky <= 1; ++ky) {
+        int sy = dy + ky;
+        bool y_ok = (sy >= 0 && sy < H);
+        const __half* row = y_ok ? (x_ch + static_cast<size_t>(sy) * W) : nullptr;
+        #pragma unroll
+        for (int kx = -1; kx <= 1; ++kx) {
+            int sx = dx + kx;
+            __half v = (y_ok && sx >= 0 && sx < W) ? row[sx] : zero_h;
+            int k_rem = (ky + 1) * 3 + (kx + 1);
+            col_chw[static_cast<size_t>(ci * 9 + k_rem) * HW_strip + col_sp] = v;
+        }
+    }
 }
 
 __global__ void scatter_strip_bias_kernel(
     const __half* __restrict__ strip_chw, const __half* __restrict__ bias,
     __half* __restrict__ out_chw, int C_out, int H, int W, int y_start, int H_chunk) {
+    int dx = blockIdx.x * 32 + threadIdx.x;
+    int ly = blockIdx.y;
+    int co = blockIdx.z;
+    if (dx >= W || ly >= H_chunk || co >= C_out) return;
     int HW_strip = H_chunk * W;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = C_out * HW_strip;
-    if (idx >= total) return;
-
-    int co = idx / HW_strip;
-    int sp = idx % HW_strip;
-    int dy = y_start + (sp / W);
-    int dx = sp % W;
-    float v = __half2float(strip_chw[idx]) + (bias ? __half2float(bias[co]) : 0.f);
-    out_chw[(static_cast<size_t>(co) * H + dy) * W + dx] = __float2half(v);
+    float v = __half2float(strip_chw[static_cast<size_t>(co) * HW_strip + ly * W + dx])
+            + (bias ? __half2float(bias[co]) : 0.f);
+    out_chw[(static_cast<size_t>(co) * H + (y_start + ly)) * W + dx] = __float2half(v);
 }
 
 __global__ void layernorm2d_f16_kernel(
@@ -372,23 +371,60 @@ __global__ void rgb_u8_to_luma_and_prods_kernel(
 
 __global__ void box_horiz_kernel(const float* __restrict__ in, float* __restrict__ out, int W, int H, int r) {
     int y = blockIdx.y;
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    if (y >= H || x >= W) return;
-    int x0 = max(0, x - r), x1 = min(W - 1, x + r);
-    float sum = 0.f;
+    int tx = threadIdx.x;
+    int bx = blockIdx.x * 256;
+    int x = bx + tx;
+    if (y >= H) return;
+
     const float* row = in + static_cast<size_t>(y) * W;
-    for (int xi = x0; xi <= x1; ++xi) sum += row[xi];
-    out[static_cast<size_t>(y) * W + x] = sum / static_cast<float>(x1 - x0 + 1);
+    if (r <= 64) {
+        __shared__ float s_row[256 + 128];
+        if (x < W) s_row[64 + tx] = row[x];
+        if (tx < r) {
+            int lx = bx - r + tx;
+            s_row[64 - r + tx] = (lx >= 0 && lx < W) ? row[lx] : 0.f;
+            int rx = bx + 256 + tx;
+            s_row[64 + 256 + tx] = (rx < W) ? row[rx] : 0.f;
+        }
+        __syncthreads();
+        if (x >= W) return;
+        int sx0 = max(0, x - r) - bx;
+        int sx1 = min(W - 1, x + r) - bx;
+        float sum = 0.f;
+        for (int xi = sx0; xi <= sx1; ++xi) sum += s_row[64 + xi];
+        out[static_cast<size_t>(y) * W + x] = sum / static_cast<float>(sx1 - sx0 + 1);
+    } else {
+        if (x >= W) return;
+        int x0 = max(0, x - r), x1 = min(W - 1, x + r);
+        float sum = 0.f;
+        for (int xi = x0; xi <= x1; ++xi) sum += row[xi];
+        out[static_cast<size_t>(y) * W + x] = sum / static_cast<float>(x1 - x0 + 1);
+    }
 }
 
+constexpr int GF_VERT_STRIP = 32;
+
 __global__ void box_vert_kernel(const float* __restrict__ in, float* __restrict__ out, int W, int H, int r) {
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    if (y >= H || x >= W) return;
-    int y0 = max(0, y - r), y1 = min(H - 1, y + r);
+    int x = blockIdx.x * 256 + threadIdx.x;
+    if (x >= W) return;
+    int y_start = blockIdx.y * GF_VERT_STRIP;
+    if (y_start >= H) return;
+
+    int y0 = max(0, y_start - r);
+    int y1 = min(H - 1, y_start + r);
     float sum = 0.f;
     for (int yi = y0; yi <= y1; ++yi) sum += in[static_cast<size_t>(yi) * W + x];
-    out[static_cast<size_t>(y) * W + x] = sum / static_cast<float>(y1 - y0 + 1);
+    out[static_cast<size_t>(y_start) * W + x] = sum / static_cast<float>(y1 - y0 + 1);
+
+    int y_end = min(H, y_start + GF_VERT_STRIP);
+    for (int y = y_start + 1; y < y_end; ++y) {
+        int add_y = y + r;
+        int sub_y = y - r - 1;
+        if (add_y < H) sum += in[static_cast<size_t>(add_y) * W + x];
+        if (sub_y >= 0) sum -= in[static_cast<size_t>(sub_y) * W + x];
+        int cnt = min(H - 1, y + r) - max(0, y - r) + 1;
+        out[static_cast<size_t>(y) * W + x] = sum / static_cast<float>(cnt);
+    }
 }
 
 __global__ void gf_ab_kernel(
@@ -413,7 +449,273 @@ __global__ void gf_final_kernel(
     out[idx] = ma[idx] * I[idx] + mb[idx];
 }
 
+__global__ void rgb_u8_luma_sq_kernel(
+    const uint8_t* __restrict__ rgb, float* __restrict__ I, float* __restrict__ II, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N) return;
+    const uint8_t* px = rgb + static_cast<size_t>(idx) * 3;
+    float luma = (0.299f * px[0] + 0.587f * px[1] + 0.114f * px[2]) * (1.0f / 255.0f);
+    I[idx] = luma;
+    II[idx] = luma * luma;
+}
+
+__global__ void gf_var_kernel(
+    const float* __restrict__ mI, const float* __restrict__ mII, float* __restrict__ varI, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N) return;
+    float mi = mI[idx];
+    varI[idx] = fmaxf(0.f, mII[idx] - mi * mi);
+}
+
+__global__ void find_bbox_288_kernel(
+    const float* __restrict__ mask_288, float scan_thresh,
+    int orig_w, int orig_h, int pad_px, int* __restrict__ out_box) {
+    __shared__ int s_min_x[256], s_min_y[256], s_max_x[256], s_max_y[256];
+    int tid = threadIdx.x;
+    int lx0 = 288, ly0 = 288, lx1 = -1, ly1 = -1;
+    constexpr int TOTAL = 288 * 288;
+    for (int i = tid; i < TOTAL; i += 256) {
+        if (mask_288[i] > scan_thresh) {
+            int y = i / 288;
+            int x = i % 288;
+            lx0 = min(lx0, x);
+            ly0 = min(ly0, y);
+            lx1 = max(lx1, x);
+            ly1 = max(ly1, y);
+        }
+    }
+    s_min_x[tid] = lx0;
+    s_min_y[tid] = ly0;
+    s_max_x[tid] = lx1;
+    s_max_y[tid] = ly1;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_min_x[tid] = min(s_min_x[tid], s_min_x[tid + s]);
+            s_min_y[tid] = min(s_min_y[tid], s_min_y[tid + s]);
+            s_max_x[tid] = max(s_max_x[tid], s_max_x[tid + s]);
+            s_max_y[tid] = max(s_max_y[tid], s_max_y[tid + s]);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int tx0 = s_min_x[0], ty0 = s_min_y[0], tx1 = s_max_x[0], ty1 = s_max_y[0];
+        if (tx1 < tx0 || ty1 < ty0) {
+            out_box[0] = 0; out_box[1] = 0; out_box[2] = 0; out_box[3] = 0;
+        } else {
+            int bx0 = max(0, static_cast<int>(floorf(static_cast<float>(tx0 - 1) * orig_w / 288.0f)) - pad_px);
+            int by0 = max(0, static_cast<int>(floorf(static_cast<float>(ty0 - 1) * orig_h / 288.0f)) - pad_px);
+            int bx1 = min(orig_w, static_cast<int>(ceilf(static_cast<float>(tx1 + 2) * orig_w / 288.0f)) + pad_px);
+            int by1 = min(orig_h, static_cast<int>(ceilf(static_cast<float>(ty1 + 2) * orig_h / 288.0f)) + pad_px);
+            out_box[0] = bx0; out_box[1] = by0; out_box[2] = bx1; out_box[3] = by1;
+        }
+    }
+}
+
+__device__ __forceinline__ float sample_bilinear_288(
+    const float* __restrict__ src, int full_x, int full_y, int orig_w, int orig_h) {
+    float sy = (full_y + 0.5f) * (288.0f / static_cast<float>(orig_h)) - 0.5f;
+    float sx = (full_x + 0.5f) * (288.0f / static_cast<float>(orig_w)) - 0.5f;
+    sy = fminf(fmaxf(sy, 0.0f), 287.0f);
+    sx = fminf(fmaxf(sx, 0.0f), 287.0f);
+    int y0 = static_cast<int>(floorf(sy));
+    int x0 = static_cast<int>(floorf(sx));
+    int y1 = min(y0 + 1, 287);
+    int x1 = min(x0 + 1, 287);
+    float wy = sy - y0;
+    float wx = sx - x0;
+    float v00 = src[y0 * 288 + x0];
+    float v01 = src[y0 * 288 + x1];
+    float v10 = src[y1 * 288 + x0];
+    float v11 = src[y1 * 288 + x1];
+    return (1.0f - wy) * ((1.0f - wx) * v00 + wx * v01) + wy * ((1.0f - wx) * v10 + wx * v11);
+}
+
+__global__ void bilinear_resize_crop_288_to_u8_kernel(
+    const float* __restrict__ src_288,
+    int bx0, int by0, int bw, int bh, int orig_w, int orig_h,
+    float threshold, uint8_t* __restrict__ out_u8) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(bw) * bh;
+    if (idx >= total) return;
+    int cx = static_cast<int>(idx % bw);
+    int cy = static_cast<int>(idx / bw);
+    float v = sample_bilinear_288(src_288, bx0 + cx, by0 + cy, orig_w, orig_h);
+    out_u8[idx] = (v > threshold) ? 1 : 0;
+}
+
+__global__ void bilinear_resize_crop_288_to_f32_kernel(
+    const float* __restrict__ src_288,
+    int bx0, int by0, int bw, int bh, int orig_w, int orig_h,
+    float* __restrict__ out_f32) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(bw) * bh;
+    if (idx >= total) return;
+    int cx = static_cast<int>(idx % bw);
+    int cy = static_cast<int>(idx / bw);
+    out_f32[idx] = sample_bilinear_288(src_288, bx0 + cx, by0 + cy, orig_w, orig_h);
+}
+
+__global__ void gf_crop_ip_from_cached_kernel(
+    const float* __restrict__ I_full, const float* __restrict__ p_crop,
+    float* __restrict__ Ip_crop, int bx0, int by0, int bw, int bh, int orig_w) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(bw) * bh;
+    if (idx >= total) return;
+    int cx = static_cast<int>(idx % bw);
+    int cy = static_cast<int>(idx / bw);
+    float iv = I_full[static_cast<size_t>(by0 + cy) * orig_w + (bx0 + cx)];
+    Ip_crop[idx] = iv * p_crop[idx];
+}
+
+__global__ void gf_crop_rgb_to_luma_prods_kernel(
+    const uint8_t* __restrict__ rgb_full, const float* __restrict__ p_crop,
+    float* __restrict__ I_crop, float* __restrict__ II_crop, float* __restrict__ Ip_crop,
+    int bx0, int by0, int bw, int bh, int orig_w) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(bw) * bh;
+    if (idx >= total) return;
+    int cx = static_cast<int>(idx % bw);
+    int cy = static_cast<int>(idx / bw);
+    const uint8_t* px = rgb_full + (static_cast<size_t>(by0 + cy) * orig_w + (bx0 + cx)) * 3;
+    float iv = (0.299f * px[0] + 0.587f * px[1] + 0.114f * px[2]) * (1.0f / 255.0f);
+    I_crop[idx] = iv;
+    II_crop[idx] = iv * iv;
+    Ip_crop[idx] = iv * p_crop[idx];
+}
+
+__global__ void gf_ab_cached_crop_kernel(
+    const float* __restrict__ mI_full, const float* __restrict__ varI_full,
+    const float* __restrict__ mp_crop, const float* __restrict__ mIp_crop,
+    float* __restrict__ a_crop, float* __restrict__ b_crop,
+    int bx0, int by0, int bw, int bh, int orig_w, float eps) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(bw) * bh;
+    if (idx >= total) return;
+    int cx = static_cast<int>(idx % bw);
+    int cy = static_cast<int>(idx / bw);
+    size_t fidx = static_cast<size_t>(by0 + cy) * orig_w + (bx0 + cx);
+    float mi = mI_full[fidx];
+    float vari = varI_full[fidx];
+    float mpv = mp_crop[idx];
+    float a = (mIp_crop[idx] - mi * mpv) / (vari + eps);
+    a_crop[idx] = a;
+    b_crop[idx] = mpv - a * mi;
+}
+
+__global__ void gf_final_threshold_cached_crop_kernel(
+    const float* __restrict__ ma_crop, const float* __restrict__ mb_crop,
+    const float* __restrict__ I_full,
+    int bx0, int by0, int bw, int bh, int orig_w, float threshold, uint8_t* __restrict__ out_u8) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(bw) * bh;
+    if (idx >= total) return;
+    int cx = static_cast<int>(idx % bw);
+    int cy = static_cast<int>(idx / bw);
+    float iv = I_full[static_cast<size_t>(by0 + cy) * orig_w + (bx0 + cx)];
+    out_u8[idx] = ((ma_crop[idx] * iv + mb_crop[idx]) > threshold) ? 1 : 0;
+}
+
+__global__ void gf_final_threshold_crop_kernel(
+    const float* __restrict__ ma_crop, const float* __restrict__ mb_crop,
+    const float* __restrict__ I_crop, int N, float threshold, uint8_t* __restrict__ out_u8) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(N)) return;
+    out_u8[idx] = ((ma_crop[idx] * I_crop[idx] + mb_crop[idx]) > threshold) ? 1 : 0;
+}
+
+static void run_box_filter_2d(
+    const float* src, float* tmp, float* dst, int W, int H, int radius, hipStream_t stream) {
+    dim3 bh_grid((W + 255) / 256, H);
+    dim3 bv_grid((W + 255) / 256, (H + GF_VERT_STRIP - 1) / GF_VERT_STRIP);
+    hipLaunchKernelGGL(box_horiz_kernel, bh_grid, dim3(256), 0, stream, src, tmp, W, H, radius);
+    hipLaunchKernelGGL(box_vert_kernel, bv_grid, dim3(256), 0, stream, tmp, dst, W, H, radius);
+}
+
+struct PostprocCropWs {
+    std::mutex mu;
+    int* box_dev = nullptr;
+    float* p_crop = nullptr;
+    float* tmp_crop = nullptr;
+    float* buf[7] = {};  // mI/Ip/mIp/II/mII/a/b (up to 7 crop buffers)
+    uint8_t* u8_crop = nullptr;
+    size_t cap_pixels = 0;
+
+    void ensure(size_t pixels) {
+        if (!box_dev) (void)hipMalloc(&box_dev, 4 * sizeof(int));
+        if (pixels > cap_pixels) {
+            if (p_crop) (void)hipFree(p_crop);
+            if (tmp_crop) (void)hipFree(tmp_crop);
+            for (int i = 0; i < 7; ++i) {
+                if (buf[i]) (void)hipFree(buf[i]);
+            }
+            if (u8_crop) (void)hipFree(u8_crop);
+            (void)hipMalloc(&p_crop, pixels * sizeof(float));
+            (void)hipMalloc(&tmp_crop, pixels * sizeof(float));
+            for (int i = 0; i < 7; ++i) (void)hipMalloc(&buf[i], pixels * sizeof(float));
+            (void)hipMalloc(&u8_crop, pixels);
+            cap_pixels = pixels;
+        }
+    }
+
+    ~PostprocCropWs() {
+        if (box_dev) (void)hipFree(box_dev);
+        if (p_crop) (void)hipFree(p_crop);
+        if (tmp_crop) (void)hipFree(tmp_crop);
+        for (int i = 0; i < 7; ++i) {
+            if (buf[i]) (void)hipFree(buf[i]);
+        }
+        if (u8_crop) (void)hipFree(u8_crop);
+    }
+};
+
+static PostprocCropWs g_crop_pp;
+
 }  // namespace
+
+struct HaloGfCache {
+    int W = 0, H = 0, radius = 0;
+    float* I = nullptr;
+    float* mI = nullptr;
+    float* varI = nullptr;
+    float* tmp = nullptr;
+    float* II = nullptr;
+    size_t cap = 0;
+
+    void ensure(const uint8_t* rgb_dev, int w, int h, int rad, hipStream_t stream) {
+        if (W == w && H == h && radius == rad && I != nullptr) return;
+        size_t N = static_cast<size_t>(w) * h;
+        if (N > cap) {
+            if (I) (void)hipFree(I);
+            if (mI) (void)hipFree(mI);
+            if (varI) (void)hipFree(varI);
+            if (tmp) (void)hipFree(tmp);
+            if (II) (void)hipFree(II);
+            (void)hipMalloc(&I, N * sizeof(float));
+            (void)hipMalloc(&mI, N * sizeof(float));
+            (void)hipMalloc(&varI, N * sizeof(float));
+            (void)hipMalloc(&tmp, N * sizeof(float));
+            (void)hipMalloc(&II, N * sizeof(float));
+            cap = N;
+        }
+        W = w; H = h; radius = rad;
+        int grd = static_cast<int>((N + 255) / 256);
+        hipLaunchKernelGGL(rgb_u8_luma_sq_kernel, dim3(grd), dim3(256), 0, stream, rgb_dev, I, II, static_cast<int>(N));
+        run_box_filter_2d(I, tmp, mI, w, h, rad, stream);
+        run_box_filter_2d(II, tmp, varI, w, h, rad, stream);  // temporarily mII
+        hipLaunchKernelGGL(gf_var_kernel, dim3(grd), dim3(256), 0, stream, mI, varI, varI, static_cast<int>(N));
+    }
+
+    ~HaloGfCache() {
+        if (I) (void)hipFree(I);
+        if (mI) (void)hipFree(mI);
+        if (varI) (void)hipFree(varI);
+        if (tmp) (void)hipFree(tmp);
+        if (II) (void)hipFree(II);
+    }
+};
 
 extern "C" {
 
@@ -524,18 +826,27 @@ void halo_conv2d_3x3_chw_f16(
         int h_c = std::min(H_strip_max, H - y0);
         int hw_s = h_c * W;
         __half* col_buf = col_workspace;
-        __half* out_buf = col_workspace + static_cast<size_t>(K_col) * hw_s;
 
-        int total_col = K_col * hw_s;
-        hipLaunchKernelGGL(im2col_3x3_strip_kernel, dim3((total_col + 255) / 256), dim3(256), 0, stream,
+        hipLaunchKernelGGL(im2col_3x3_strip_kernel,
+                           dim3((W + 31) / 32, h_c, C_in), dim3(32), 0, stream,
                            x_chw, col_buf, C_in, H, W, y0, h_c);
 
-        lt_gemm_f16(HIPBLAS_OP_N, HIPBLAS_OP_N, hw_s, C_out, K_col,
-                    col_buf, hw_s, w_oihw, K_col, out_buf, hw_s, stream);
-
-        int total_out = C_out * hw_s;
-        hipLaunchKernelGGL(scatter_strip_bias_kernel, dim3((total_out + 255) / 256), dim3(256), 0, stream,
-                           out_buf, b, y_chw, C_out, H, W, y0, h_c);
+        if (y0 == 0 && h_c == H) {
+            lt_gemm_f16(HIPBLAS_OP_N, HIPBLAS_OP_N, hw_s, C_out, K_col,
+                        col_buf, hw_s, w_oihw, K_col, y_chw, hw_s, stream);
+            if (b != nullptr) {
+                int total = C_out * hw_s;
+                hipLaunchKernelGGL(add_bias_chw_f16_kernel, dim3((total + 255) / 256), dim3(256), 0, stream,
+                                   y_chw, b, C_out, hw_s);
+            }
+        } else {
+            __half* out_buf = col_workspace + static_cast<size_t>(K_col) * hw_s;
+            lt_gemm_f16(HIPBLAS_OP_N, HIPBLAS_OP_N, hw_s, C_out, K_col,
+                        col_buf, hw_s, w_oihw, K_col, out_buf, hw_s, stream);
+            hipLaunchKernelGGL(scatter_strip_bias_kernel,
+                               dim3((W + 31) / 32, h_c, C_out), dim3(32), 0, stream,
+                               out_buf, b, y_chw, C_out, H, W, y0, h_c);
+        }
     }
 }
 
@@ -560,13 +871,8 @@ void halo_fast_guided_filter_u8(
     hipLaunchKernelGGL(rgb_u8_to_luma_and_prods_kernel, dim3(grd), dim3(blk), 0, stream,
                        guide_rgb, mask_logits, I, II, Ip, static_cast<int>(N));
 
-    dim3 bh_grid((W + 255) / 256, H);
-    dim3 bv_grid((W + 15) / 16, (H + 15) / 16);
-    dim3 bv_blk(16, 16);
-
     auto box_filter = [&](const float* src, float* dst) {
-        hipLaunchKernelGGL(box_horiz_kernel, bh_grid, dim3(256), 0, stream, src, tmp, W, H, radius);
-        hipLaunchKernelGGL(box_vert_kernel, bv_grid, bv_blk, 0, stream, tmp, dst, W, H, radius);
+        run_box_filter_2d(src, tmp, dst, W, H, radius, stream);
     };
 
     box_filter(I, mI);
@@ -581,6 +887,110 @@ void halo_fast_guided_filter_u8(
 
     hipLaunchKernelGGL(gf_final_kernel, dim3(grd), dim3(blk), 0, stream,
                        mI, mp, I, refined_logits, static_cast<int>(N));
+}
+
+HaloGfCache* halo_gf_cache_create(void) {
+    return new HaloGfCache();
+}
+
+void halo_gf_cache_destroy(HaloGfCache* cache) {
+    delete cache;
+}
+
+void halo_postprocess_mask_dev_crop(
+    const float* mask_288_dev,
+    HaloGfCache* gf_cache_opt,
+    const uint8_t* rgb_dev,
+    int orig_w, int orig_h,
+    int use_guided_filter, int gf_radius, float gf_eps,
+    float threshold,
+    uint8_t* out_crop_u8_host,
+    int* out_box_xyxy,
+    hipStream_t stream) {
+    std::lock_guard<std::mutex> lock(g_crop_pp.mu);
+    g_crop_pp.ensure(1);  // ensures box_dev allocated
+    bool do_gf = (use_guided_filter != 0 && rgb_dev != nullptr);
+    float scan_t = do_gf ? (threshold - 1.5f) : threshold;
+    int pad_px = do_gf ? (2 * gf_radius + 4) : 2;
+
+    hipLaunchKernelGGL(find_bbox_288_kernel, dim3(1), dim3(256), 0, stream,
+                       mask_288_dev, scan_t, orig_w, orig_h, pad_px, g_crop_pp.box_dev);
+    (void)hipMemcpyAsync(out_box_xyxy, g_crop_pp.box_dev, 4 * sizeof(int), hipMemcpyDeviceToHost, stream);
+    (void)hipStreamSynchronize(stream);
+
+    int bx0 = out_box_xyxy[0], by0 = out_box_xyxy[1], bx1 = out_box_xyxy[2], by1 = out_box_xyxy[3];
+    if (bx1 <= bx0 || by1 <= by0) {
+        return;
+    }
+
+    int bw = bx1 - bx0;
+    int bh = by1 - by0;
+    size_t crop_pix = static_cast<size_t>(bw) * bh;
+    g_crop_pp.ensure(crop_pix);
+    int grd = static_cast<int>((crop_pix + 255) / 256);
+
+    if (!do_gf) {
+        hipLaunchKernelGGL(bilinear_resize_crop_288_to_u8_kernel, dim3(grd), dim3(256), 0, stream,
+                           mask_288_dev, bx0, by0, bw, bh, orig_w, orig_h, threshold, g_crop_pp.u8_crop);
+    } else {
+        hipLaunchKernelGGL(bilinear_resize_crop_288_to_f32_kernel, dim3(grd), dim3(256), 0, stream,
+                           mask_288_dev, bx0, by0, bw, bh, orig_w, orig_h, g_crop_pp.p_crop);
+        float* mp  = g_crop_pp.buf[0];
+        float* Ip  = g_crop_pp.buf[1];
+        float* mIp = g_crop_pp.buf[2];
+        float* a   = g_crop_pp.buf[3];
+        float* b   = g_crop_pp.buf[4];
+
+        if (gf_cache_opt != nullptr) {
+            gf_cache_opt->ensure(rgb_dev, orig_w, orig_h, gf_radius, stream);
+            hipLaunchKernelGGL(gf_crop_ip_from_cached_kernel, dim3(grd), dim3(256), 0, stream,
+                               gf_cache_opt->I, g_crop_pp.p_crop, Ip, bx0, by0, bw, bh, orig_w);
+            run_box_filter_2d(g_crop_pp.p_crop, g_crop_pp.tmp_crop, mp, bw, bh, gf_radius, stream);
+            run_box_filter_2d(Ip, g_crop_pp.tmp_crop, mIp, bw, bh, gf_radius, stream);
+            hipLaunchKernelGGL(gf_ab_cached_crop_kernel, dim3(grd), dim3(256), 0, stream,
+                               gf_cache_opt->mI, gf_cache_opt->varI, mp, mIp, a, b,
+                               bx0, by0, bw, bh, orig_w, gf_eps);
+            run_box_filter_2d(a, g_crop_pp.tmp_crop, mp, bw, bh, gf_radius, stream);
+            run_box_filter_2d(b, g_crop_pp.tmp_crop, mIp, bw, bh, gf_radius, stream);
+            hipLaunchKernelGGL(gf_final_threshold_cached_crop_kernel, dim3(grd), dim3(256), 0, stream,
+                               mp, mIp, gf_cache_opt->I, bx0, by0, bw, bh, orig_w, threshold, g_crop_pp.u8_crop);
+        } else {
+            float* I_c  = g_crop_pp.buf[5];
+            float* II_c = g_crop_pp.buf[6];
+            hipLaunchKernelGGL(gf_crop_rgb_to_luma_prods_kernel, dim3(grd), dim3(256), 0, stream,
+                               rgb_dev, g_crop_pp.p_crop, I_c, II_c, Ip, bx0, by0, bw, bh, orig_w);
+            run_box_filter_2d(g_crop_pp.p_crop, g_crop_pp.tmp_crop, mp, bw, bh, gf_radius, stream);
+            run_box_filter_2d(Ip, g_crop_pp.tmp_crop, mIp, bw, bh, gf_radius, stream);
+            run_box_filter_2d(I_c, g_crop_pp.tmp_crop, a, bw, bh, gf_radius, stream);   // mI in a
+            run_box_filter_2d(II_c, g_crop_pp.tmp_crop, b, bw, bh, gf_radius, stream);  // mII in b
+            hipLaunchKernelGGL(gf_ab_kernel, dim3(grd), dim3(256), 0, stream,
+                               a, mp, b, mIp, a, b, static_cast<int>(crop_pix), gf_eps);
+            run_box_filter_2d(a, g_crop_pp.tmp_crop, mp, bw, bh, gf_radius, stream);
+            run_box_filter_2d(b, g_crop_pp.tmp_crop, mIp, bw, bh, gf_radius, stream);
+            hipLaunchKernelGGL(gf_final_threshold_crop_kernel, dim3(grd), dim3(256), 0, stream,
+                               mp, mIp, I_c, static_cast<int>(crop_pix), threshold, g_crop_pp.u8_crop);
+        }
+    }
+
+    (void)hipMemcpyAsync(out_crop_u8_host, g_crop_pp.u8_crop, crop_pix, hipMemcpyDeviceToHost, stream);
+    (void)hipStreamSynchronize(stream);
+}
+
+void halo_upsample_288_threshold_dev_crop(
+    const float* mask_288_dev,
+    int crop_w, int crop_h,
+    float threshold,
+    uint8_t* out_crop_u8_host,
+    hipStream_t stream) {
+    if (!mask_288_dev || !out_crop_u8_host || crop_w <= 0 || crop_h <= 0) return;
+    std::lock_guard<std::mutex> lock(g_crop_pp.mu);
+    size_t crop_pix = static_cast<size_t>(crop_w) * crop_h;
+    g_crop_pp.ensure(crop_pix);
+    int grd = static_cast<int>((crop_pix + 255) / 256);
+    hipLaunchKernelGGL(bilinear_resize_crop_288_to_u8_kernel, dim3(grd), dim3(256), 0, stream,
+                       mask_288_dev, 0, 0, crop_w, crop_h, crop_w, crop_h, threshold, g_crop_pp.u8_crop);
+    (void)hipMemcpyAsync(out_crop_u8_host, g_crop_pp.u8_crop, crop_pix, hipMemcpyDeviceToHost, stream);
+    (void)hipStreamSynchronize(stream);
 }
 
 }  // extern "C"

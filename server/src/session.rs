@@ -8,9 +8,10 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::ffi::{
-    postprocess_mask, DeviceBuf, HaloVisionOutputs, PcsEngine, PvsCache, PvsEngine, VisionEngine,
+    copy_dev_f32_to_host, postprocess_mask_dev_crop, upsample_288_threshold_dev_crop, DeviceBuf,
+    GfCache, HaloVisionOutputs, PcsEngine, PvsCache, PvsEngine, VisionEngine,
 };
-use crate::rle::{encode_mask, EncodedMask};
+use crate::rle::{encode_mask_crop, EncodedMask};
 use crate::tokenizer::ClipTokenizer;
 
 const PCS_FPN_BYTES: [usize; 3] = [
@@ -68,6 +69,7 @@ pub struct SessionEntry {
     pub height: i32,
     pub pvs_cache: Option<PvsCache>,
     pub pcs_fpn_owned: Option<[DeviceBuf; 3]>,
+    pub gf_cache: GfCache,
 }
 
 impl SessionEntry {
@@ -300,6 +302,7 @@ impl GpuRuntime {
             height: h,
             pvs_cache,
             pcs_fpn_owned,
+            gf_cache: GfCache::new(),
         })
     }
 
@@ -381,12 +384,100 @@ impl GpuRuntime {
         entry.pcs_fpn_owned = Some(bufs);
         Ok(())
     }
+}
 
-    fn segment_entry(
+pub struct SegmentRawWork {
+    pub session_id: Option<String>,
+    pub width: i32,
+    pub height: i32,
+    pub best_index: usize,
+    pub scores: Vec<f32>,
+    pub roi_refined: bool,
+    pub roi_box_px: Option<[i32; 4]>,
+    pub guided_filter_applied: bool,
+    pub format: String,
+    pub t0: Instant,
+    pub crops: Vec<([i32; 4], Vec<u8>)>,
+}
+
+impl SegmentRawWork {
+    pub fn finish(self) -> Result<SegmentResponse, String> {
+        let mut masks = Vec::with_capacity(self.crops.len());
+        for (i, (cbox, crop_u8)) in self.crops.into_iter().enumerate() {
+            let enc = encode_mask_crop(
+                &crop_u8,
+                cbox,
+                self.width as u32,
+                self.height as u32,
+                &self.format,
+            )?;
+            masks.push(SegmentMaskItem {
+                score: self.scores[i],
+                mask: enc,
+            });
+        }
+        Ok(SegmentResponse {
+            session_id: self.session_id,
+            width: self.width,
+            height: self.height,
+            best_index: self.best_index,
+            scores: self.scores,
+            roi_refined: self.roi_refined,
+            roi_box_px: self.roi_box_px,
+            guided_filter_applied: self.guided_filter_applied,
+            latency_ms: round_ms(self.t0.elapsed().as_secs_f64() * 1000.0),
+            masks,
+        })
+    }
+}
+
+pub struct DetectRawWork {
+    pub session_id: Option<String>,
+    pub prompt: String,
+    pub width: i32,
+    pub height: i32,
+    pub format: String,
+    pub t0: Instant,
+    pub items: Vec<([f32; 4], f32, [i32; 4], Vec<u8>)>,
+}
+
+impl DetectRawWork {
+    pub fn finish(self) -> Result<DetectResponse, String> {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let mut detections = Vec::with_capacity(self.items.len());
+        for (b, score, cbox, crop_u8) in self.items {
+            let enc = encode_mask_crop(
+                &crop_u8,
+                cbox,
+                self.width as u32,
+                self.height as u32,
+                &self.format,
+            )?;
+            detections.push(DetectionItem {
+                box_xyxy_norm: b,
+                box_xyxy_px: [b[0] * w, b[1] * h, b[2] * w, b[3] * h],
+                score,
+                mask: enc,
+            });
+        }
+        Ok(DetectResponse {
+            session_id: self.session_id,
+            prompt: self.prompt,
+            width: self.width,
+            height: self.height,
+            latency_ms: round_ms(self.t0.elapsed().as_secs_f64() * 1000.0),
+            detections,
+        })
+    }
+}
+
+impl GpuRuntime {
+    fn segment_entry_gpu(
         &mut self,
         entry: &mut SessionEntry,
         params: &SegmentParams,
-    ) -> Result<SegmentResponse, String> {
+    ) -> Result<SegmentRawWork, String> {
         let t0 = Instant::now();
         self.ensure_pvs_for_entry(entry)?;
         let w = entry.width;
@@ -400,10 +491,10 @@ impl GpuRuntime {
         let use_gf = params.guided_filter.unwrap_or(true);
         let gf_radius = params.gf_radius.unwrap_or(8);
         let gf_eps = params.gf_eps.unwrap_or(1e-4);
-        let format = params.mask_format.as_deref().unwrap_or("rle");
+        let format = params.mask_format.as_deref().unwrap_or("rle").to_string();
 
         let cache = entry.pvs_cache.as_ref().unwrap();
-        let (masks_288, scores, n_masks) = self.pvs.decode(
+        let (masks_288_dev, chosen_indices, scores) = self.pvs.decode_dev(
             cache,
             &pts_flat,
             &labels,
@@ -411,7 +502,7 @@ impl GpuRuntime {
             None,
             multimask,
         )?;
-        if n_masks == 0 {
+        if chosen_indices.is_empty() {
             return Err("PVS decode returned 0 masks".to_string());
         }
 
@@ -424,13 +515,14 @@ impl GpuRuntime {
 
         // Optional 2-stage ROI refinement for 2K/4K detail
         if params.roi_refine {
-            let coarse_best = &masks_288[best_idx * 288 * 288..(best_idx + 1) * 288 * 288];
-            if let Some(crop_px) = compute_roi_box_from_288(coarse_best, w, h, threshold) {
+            let best_ptr = unsafe { masks_288_dev.add(chosen_indices[best_idx] * 288 * 288) };
+            let coarse_best = copy_dev_f32_to_host(best_ptr, 288 * 288);
+            if let Some(crop_px) = compute_roi_box_from_288(&coarse_best, w, h, threshold) {
                 let [cx0, cy0, cx1, cy1] = crop_px;
                 let cw = (cx1 - cx0) as f32;
                 let ch = (cy1 - cy0) as f32;
                 if cw >= 16.0 && ch >= 16.0 {
-                    let mask_in_288 = sample_mask_288_to_roi_288(coarse_best, crop_px, w, h);
+                    let mask_in_288 = sample_mask_288_to_roi_288(&coarse_best, crop_px, w, h);
 
                     let mut roi_pts_flat = Vec::with_capacity(pts_flat.len());
                     for p in pts_flat.chunks_exact(2) {
@@ -456,7 +548,7 @@ impl GpuRuntime {
                     )?;
                     let mut roi_cache = PvsCache::new();
                     self.pvs.prepare_image(&vis_roi, &mut roi_cache)?;
-                    let (roi_masks_288, roi_scores, roi_n) = self.pvs.decode(
+                    let (roi_masks_dev, roi_chosen, roi_scores) = self.pvs.decode_dev(
                         &roi_cache,
                         &roi_pts_flat,
                         &labels,
@@ -464,17 +556,15 @@ impl GpuRuntime {
                         Some(&mask_in_288),
                         false,
                     )?;
-                    if roi_n >= 1 {
-                        let mask_u8 = paste_roi_288_to_u8(
-                            &roi_masks_288[..288 * 288],
-                            crop_px,
-                            w,
-                            h,
+                    if !roi_chosen.is_empty() {
+                        let r_ptr = unsafe { roi_masks_dev.add(roi_chosen[0] * 288 * 288) };
+                        let crop_u8 = upsample_288_threshold_dev_crop(
+                            r_ptr,
+                            cx1 - cx0,
+                            cy1 - cy0,
                             threshold,
                         );
-                        let enc = encode_mask(&mask_u8, w as u32, h as u32, format)?;
-                        let top_score = roi_scores[0];
-                        return Ok(SegmentResponse {
+                        return Ok(SegmentRawWork {
                             session_id: None,
                             width: w,
                             height: h,
@@ -483,38 +573,34 @@ impl GpuRuntime {
                             roi_refined: true,
                             roi_box_px: Some(crop_px),
                             guided_filter_applied: false,
-                            latency_ms: round_ms(t0.elapsed().as_secs_f64() * 1000.0),
-                            masks: vec![SegmentMaskItem {
-                                score: top_score,
-                                mask: enc,
-                            }],
+                            format,
+                            t0,
+                            crops: vec![(crop_px, crop_u8)],
                         });
                     }
                 }
             }
         }
 
-        let mut items = Vec::with_capacity(n_masks);
-        for m in 0..n_masks {
-            let slice_288 = &masks_288[m * 288 * 288..(m + 1) * 288 * 288];
-            let mask_u8 = postprocess_mask(
-                slice_288,
-                entry.rgb_dev.ptr as *const u8,
+        let mut crops = Vec::with_capacity(chosen_indices.len());
+        let rgb_ptr = entry.rgb_dev.ptr as *const u8;
+        for &slot in &chosen_indices {
+            let m_ptr = unsafe { masks_288_dev.add(slot * 288 * 288) };
+            let (cbox, crop_u8) = postprocess_mask_dev_crop(
+                m_ptr,
+                if use_gf { Some(&mut entry.gf_cache) } else { None },
+                rgb_ptr,
                 w,
                 h,
                 use_gf,
                 gf_radius,
                 gf_eps,
                 threshold,
-            )?;
-            let enc = encode_mask(&mask_u8, w as u32, h as u32, format)?;
-            items.push(SegmentMaskItem {
-                score: scores[m],
-                mask: enc,
-            });
+            );
+            crops.push((cbox, crop_u8));
         }
 
-        Ok(SegmentResponse {
+        Ok(SegmentRawWork {
             session_id: None,
             width: w,
             height: h,
@@ -523,35 +609,36 @@ impl GpuRuntime {
             roi_refined: false,
             roi_box_px: None,
             guided_filter_applied: use_gf,
-            latency_ms: round_ms(t0.elapsed().as_secs_f64() * 1000.0),
-            masks: items,
+            format,
+            t0,
+            crops,
         })
     }
 
-    pub fn segment_session(
+    pub fn segment_session_gpu(
         &mut self,
         session_id: &str,
         params: &SegmentParams,
-    ) -> Result<SegmentResponse, String> {
+    ) -> Result<SegmentRawWork, String> {
         let mut entry = self
             .touch_and_take_session(session_id)
             .ok_or_else(|| format!("Session '{session_id}' not found"))?;
-        let res = self.segment_entry(&mut entry, params);
+        let res = self.segment_entry_gpu(&mut entry, params);
         self.sessions.push_back(entry);
         let mut out = res?;
         out.session_id = Some(session_id.to_string());
         Ok(out)
     }
 
-    pub fn segment_oneshot(
+    pub fn segment_oneshot_gpu(
         &mut self,
         rgb_u8: &[u8],
         w: i32,
         h: i32,
         params: &SegmentParams,
-    ) -> Result<SegmentResponse, String> {
+    ) -> Result<SegmentRawWork, String> {
         let mut entry = self.build_session_entry("oneshot".to_string(), rgb_u8, w, h, SessionMode::Pvs)?;
-        self.segment_entry(&mut entry, params)
+        self.segment_entry_gpu(&mut entry, params)
     }
 
     fn get_or_encode_text(&mut self, prompt: &str) -> Result<(&DeviceBuf, &DeviceBuf), String> {
@@ -579,11 +666,11 @@ impl GpuRuntime {
         Ok((t, p))
     }
 
-    fn detect_entry(
+    fn detect_entry_gpu(
         &mut self,
         entry: &mut SessionEntry,
         params: &DetectParams,
-    ) -> Result<DetectResponse, String> {
+    ) -> Result<DetectRawWork, String> {
         if self.pcs.is_none() {
             return Err("PCS engine is disabled on this server".to_string());
         }
@@ -599,80 +686,102 @@ impl GpuRuntime {
         let gf_radius = params.gf_radius.unwrap_or(8);
         let gf_eps = params.gf_eps.unwrap_or(1e-4);
         let mask_threshold = params.mask_threshold.unwrap_or(0.0);
-        let format = params.mask_format.as_deref().unwrap_or("rle");
+        let format = params.mask_format.as_deref().unwrap_or("rle").to_string();
 
         let prompt_key = params.prompt.trim().to_string();
-        // Ensure text embedding cached before borrowing self.pcs mutably
         let _ = self.get_or_encode_text(&prompt_key)?;
-        let (boxes, scores, masks_288) = {
+        let (boxes, scores, masks_288_dev) = {
             let (text_dev, pad_dev) = self.text_cache.get(&prompt_key).unwrap();
             let pcs = self.pcs.as_mut().unwrap();
-            pcs.decode(&vis_out, text_dev, pad_dev, threshold, max_dets)?
+            pcs.decode_dev(&vis_out, text_dev, pad_dev, threshold, max_dets)?
         };
 
-        let mut detections = Vec::with_capacity(scores.len());
+        let mut items = Vec::with_capacity(scores.len());
+        let rgb_ptr = entry.rgb_dev.ptr as *const u8;
         for (i, &score) in scores.iter().enumerate() {
-            let slice_288 = &masks_288[i * 288 * 288..(i + 1) * 288 * 288];
-            let mask_u8 = postprocess_mask(
-                slice_288,
-                entry.rgb_dev.ptr as *const u8,
+            let m_ptr = unsafe { masks_288_dev.add(i * 288 * 288) };
+            let (cbox, crop_u8) = postprocess_mask_dev_crop(
+                m_ptr,
+                if use_gf { Some(&mut entry.gf_cache) } else { None },
+                rgb_ptr,
                 w,
                 h,
                 use_gf,
                 gf_radius,
                 gf_eps,
                 mask_threshold,
-            )?;
-            let enc = encode_mask(&mask_u8, w as u32, h as u32, format)?;
-            let b = boxes[i];
-            detections.push(DetectionItem {
-                box_xyxy_norm: b,
-                box_xyxy_px: [
-                    b[0] * w as f32,
-                    b[1] * h as f32,
-                    b[2] * w as f32,
-                    b[3] * h as f32,
-                ],
-                score,
-                mask: enc,
-            });
+            );
+            items.push((boxes[i], score, cbox, crop_u8));
         }
 
-        Ok(DetectResponse {
+        Ok(DetectRawWork {
             session_id: None,
             prompt: prompt_key,
             width: w,
             height: h,
-            latency_ms: round_ms(t0.elapsed().as_secs_f64() * 1000.0),
-            detections,
+            format,
+            t0,
+            items,
         })
     }
 
-    pub fn detect_session(
+    pub fn detect_session_gpu(
         &mut self,
         session_id: &str,
         params: &DetectParams,
-    ) -> Result<DetectResponse, String> {
+    ) -> Result<DetectRawWork, String> {
         let mut entry = self
             .touch_and_take_session(session_id)
             .ok_or_else(|| format!("Session '{session_id}' not found"))?;
-        let res = self.detect_entry(&mut entry, params);
+        let res = self.detect_entry_gpu(&mut entry, params);
         self.sessions.push_back(entry);
         let mut out = res?;
         out.session_id = Some(session_id.to_string());
         Ok(out)
     }
 
-    pub fn detect_oneshot(
+    pub fn detect_oneshot_gpu(
         &mut self,
         rgb_u8: &[u8],
         w: i32,
         h: i32,
         params: &DetectParams,
-    ) -> Result<DetectResponse, String> {
+    ) -> Result<DetectRawWork, String> {
         let mut entry = self.build_session_entry("oneshot".to_string(), rgb_u8, w, h, SessionMode::Pcs)?;
-        self.detect_entry(&mut entry, params)
+        self.detect_entry_gpu(&mut entry, params)
     }
+}
+
+pub fn segment_session_unlocked(rt: &SharedRuntime, id: &str, params: &SegmentParams) -> Result<SegmentResponse, String> {
+    let raw = {
+        let mut guard = rt.blocking_lock();
+        guard.segment_session_gpu(id, params)?
+    };
+    raw.finish()
+}
+
+pub fn segment_oneshot_unlocked(rt: &SharedRuntime, rgb_u8: &[u8], w: i32, h: i32, params: &SegmentParams) -> Result<SegmentResponse, String> {
+    let raw = {
+        let mut guard = rt.blocking_lock();
+        guard.segment_oneshot_gpu(rgb_u8, w, h, params)?
+    };
+    raw.finish()
+}
+
+pub fn detect_session_unlocked(rt: &SharedRuntime, id: &str, params: &DetectParams) -> Result<DetectResponse, String> {
+    let raw = {
+        let mut guard = rt.blocking_lock();
+        guard.detect_session_gpu(id, params)?
+    };
+    raw.finish()
+}
+
+pub fn detect_oneshot_unlocked(rt: &SharedRuntime, rgb_u8: &[u8], w: i32, h: i32, params: &DetectParams) -> Result<DetectResponse, String> {
+    let raw = {
+        let mut guard = rt.blocking_lock();
+        guard.detect_oneshot_gpu(rgb_u8, w, h, params)?
+    };
+    raw.finish()
 }
 
 pub type SharedRuntime = Arc<Mutex<GpuRuntime>>;
@@ -809,24 +918,6 @@ fn sample_mask_288_to_roi_288(coarse_288: &[f32], crop_px: [i32; 4], w: i32, h: 
             let img_x = cx0 as f32 + ((dx as f32 + 0.5) * cw / 288.0);
             let sx = (img_x * 288.0 / w as f32) - 0.5;
             out[row_off + dx] = bilinear_sample_288(coarse_288, sx, sy);
-        }
-    }
-    out
-}
-
-fn paste_roi_288_to_u8(roi_288: &[f32], crop_px: [i32; 4], w: i32, h: i32, threshold: f32) -> Vec<u8> {
-    let [cx0, cy0, cx1, cy1] = crop_px;
-    let cw = (cx1 - cx0) as f32;
-    let ch = (cy1 - cy0) as f32;
-    let mut out = vec![0u8; (w as usize) * (h as usize)];
-    for y in cy0..cy1 {
-        let sy = ((y - cy0) as f32 + 0.5) * 288.0 / ch - 0.5;
-        let out_row = &mut out[(y as usize) * (w as usize)..((y + 1) as usize) * (w as usize)];
-        for x in cx0..cx1 {
-            let sx = ((x - cx0) as f32 + 0.5) * 288.0 / cw - 0.5;
-            if bilinear_sample_288(roi_288, sx, sy) > threshold {
-                out_row[x as usize] = 1;
-            }
         }
     }
     out

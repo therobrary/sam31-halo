@@ -24,6 +24,7 @@ pub enum HaloSamVisionEngine {}
 pub enum HaloSamPvsEngine {}
 pub enum HaloPvsImageCache {}
 pub enum HaloSamPcsEngine {}
+pub enum HaloGfCache {}
 
 extern "C" {
     fn halo_dev_malloc(bytes: usize) -> *mut c_void;
@@ -111,6 +112,97 @@ extern "C" {
         out_num_dets: *mut c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn halo_pcs_decode_dev(
+        eng: *mut HaloSamPcsEngine,
+        vis: *const HaloVisionOutputs,
+        text_32x256_dev: *const c_void,
+        pad_mask_32_dev: *const u8,
+        score_threshold: c_float,
+        max_dets: c_int,
+        out_boxes_xyxy_norm_host: *mut c_float,
+        out_scores_host: *mut c_float,
+        out_masks_288_dev: *mut *const c_float,
+        out_num_dets: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn halo_pvs_decode_dev(
+        eng: *mut HaloSamPvsEngine,
+        cache: *const HaloPvsImageCache,
+        points_xy_norm: *const c_float,
+        point_labels: *const c_int,
+        num_points: c_int,
+        box_xyxy_norm: *const c_float,
+        mask_in_288_host: *const c_float,
+        multimask_output: c_int,
+        out_masks_288_dev: *mut *const c_float,
+        out_chosen_indices_host: *mut c_int,
+        out_iou_scores_host: *mut c_float,
+        out_num_masks: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn halo_gf_cache_create() -> *mut HaloGfCache;
+    fn halo_gf_cache_destroy(cache: *mut HaloGfCache);
+    fn halo_postprocess_mask_dev_crop(
+        mask_288_dev: *const c_float,
+        gf_cache_opt: *mut HaloGfCache,
+        rgb_dev: *const u8,
+        orig_w: c_int,
+        orig_h: c_int,
+        use_guided_filter: c_int,
+        gf_radius: c_int,
+        gf_eps: c_float,
+        threshold: c_float,
+        out_crop_u8_host: *mut u8,
+        out_box_xyxy: *mut c_int,
+        stream: *mut c_void,
+    );
+    fn halo_upsample_288_threshold_dev_crop(
+        mask_288_dev: *const c_float,
+        crop_w: c_int,
+        crop_h: c_int,
+        threshold: c_float,
+        out_crop_u8_host: *mut u8,
+        stream: *mut c_void,
+    );
+}
+
+pub struct GfCache {
+    pub(crate) ptr: *mut HaloGfCache,
+}
+
+unsafe impl Send for GfCache {}
+unsafe impl Sync for GfCache {}
+
+impl GfCache {
+    pub fn new() -> Self {
+        Self {
+            ptr: unsafe { halo_gf_cache_create() },
+        }
+    }
+}
+
+impl Drop for GfCache {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { halo_gf_cache_destroy(self.ptr) };
+        }
+    }
+}
+
+pub fn copy_dev_f32_to_host(src_dev: *const c_float, count: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; count];
+    if count > 0 {
+        unsafe {
+            halo_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                src_dev as *const c_void,
+                count * std::mem::size_of::<f32>(),
+                ptr::null_mut(),
+            );
+            halo_stream_sync(ptr::null_mut());
+        }
+    }
+    out
 }
 
 pub struct DeviceBuf {
@@ -331,6 +423,52 @@ impl PvsEngine {
         scores.truncate(n);
         Ok((masks, scores, n))
     }
+
+    pub fn decode_dev(
+        &mut self,
+        cache: &PvsCache,
+        points_xy_norm: &[f32],
+        point_labels: &[i32],
+        box_xyxy_norm: Option<[f32; 4]>,
+        mask_in_288: Option<&[f32]>,
+        multimask: bool,
+    ) -> Result<(*const c_float, Vec<usize>, Vec<f32>), String> {
+        let max_masks = if multimask { 3 } else { 1 };
+        let mut chosen = vec![0 as c_int; max_masks];
+        let mut scores = vec![0.0f32; max_masks];
+        let mut nm: c_int = 0;
+        let mut masks_dev: *const c_float = ptr::null();
+
+        let pts_ptr = if points_xy_norm.is_empty() { ptr::null() } else { points_xy_norm.as_ptr() };
+        let lbl_ptr = if point_labels.is_empty() { ptr::null() } else { point_labels.as_ptr() };
+        let box_ptr = box_xyxy_norm.as_ref().map(|b| b.as_ptr()).unwrap_or(ptr::null());
+        let mask_ptr = mask_in_288.map(|m| m.as_ptr()).unwrap_or(ptr::null());
+
+        let rc = unsafe {
+            halo_pvs_decode_dev(
+                self.ptr,
+                cache.ptr,
+                pts_ptr,
+                lbl_ptr,
+                point_labels.len() as c_int,
+                box_ptr,
+                mask_ptr,
+                if multimask { 1 } else { 0 },
+                &mut masks_dev,
+                chosen.as_mut_ptr(),
+                scores.as_mut_ptr(),
+                &mut nm,
+                ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("halo_pvs_decode_dev failed: {rc}"));
+        }
+        let n = nm.max(0) as usize;
+        scores.truncate(n);
+        let chosen_idx = chosen[..n].iter().map(|&c| c as usize).collect();
+        Ok((masks_dev, chosen_idx, scores))
+    }
 }
 
 impl Drop for PvsEngine {
@@ -370,6 +508,62 @@ pub fn postprocess_mask(
         return Err(format!("halo_pvs_postprocess_mask failed: {rc}"));
     }
     Ok(out)
+}
+
+pub fn postprocess_mask_dev_crop(
+    mask_288_dev: *const c_float,
+    gf_cache: Option<&mut GfCache>,
+    rgb_dev: *const u8,
+    orig_w: i32,
+    orig_h: i32,
+    use_guided_filter: bool,
+    gf_radius: i32,
+    gf_eps: f32,
+    threshold: f32,
+) -> ([i32; 4], Vec<u8>) {
+    let mut box_xyxy = [0i32; 4];
+    let mut out = vec![0u8; (orig_w as usize) * (orig_h as usize)];
+    let gf_ptr = gf_cache.map(|c| c.ptr).unwrap_or(ptr::null_mut());
+    unsafe {
+        halo_postprocess_mask_dev_crop(
+            mask_288_dev,
+            gf_ptr,
+            rgb_dev,
+            orig_w,
+            orig_h,
+            if use_guided_filter { 1 } else { 0 },
+            gf_radius,
+            gf_eps,
+            threshold,
+            out.as_mut_ptr(),
+            box_xyxy.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+    }
+    let bw = (box_xyxy[2] - box_xyxy[0]).max(0) as usize;
+    let bh = (box_xyxy[3] - box_xyxy[1]).max(0) as usize;
+    out.truncate(bw * bh);
+    (box_xyxy, out)
+}
+
+pub fn upsample_288_threshold_dev_crop(
+    mask_288_dev: *const c_float,
+    crop_w: i32,
+    crop_h: i32,
+    threshold: f32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (crop_w as usize) * (crop_h as usize)];
+    unsafe {
+        halo_upsample_288_threshold_dev_crop(
+            mask_288_dev,
+            crop_w,
+            crop_h,
+            threshold,
+            out.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+    }
+    out
 }
 
 pub struct PcsEngine {
@@ -448,6 +642,46 @@ impl PcsEngine {
         scores.truncate(n);
         masks.truncate(n * 288 * 288);
         Ok((boxes, scores, masks))
+    }
+
+    pub fn decode_dev(
+        &mut self,
+        vis: &HaloVisionOutputs,
+        text_dev: &DeviceBuf,
+        pad_dev: &DeviceBuf,
+        threshold: f32,
+        max_dets: usize,
+    ) -> Result<(Vec<[f32; 4]>, Vec<f32>, *const c_float), String> {
+        let cap = max_dets.min(200).max(1);
+        let mut boxes_flat = vec![0.0f32; cap * 4];
+        let mut scores = vec![0.0f32; cap];
+        let mut nd: c_int = 0;
+        let mut masks_dev: *const c_float = ptr::null();
+
+        let rc = unsafe {
+            halo_pcs_decode_dev(
+                self.ptr,
+                vis,
+                text_dev.ptr,
+                pad_dev.ptr as *const u8,
+                threshold,
+                cap as c_int,
+                boxes_flat.as_mut_ptr(),
+                scores.as_mut_ptr(),
+                &mut masks_dev,
+                &mut nd,
+                ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("halo_pcs_decode_dev failed: {rc}"));
+        }
+        let n = (nd.max(0) as usize).min(cap);
+        let boxes = (0..n)
+            .map(|i| [boxes_flat[4 * i], boxes_flat[4 * i + 1], boxes_flat[4 * i + 2], boxes_flat[4 * i + 3]])
+            .collect();
+        scores.truncate(n);
+        Ok((boxes, scores, masks_dev))
     }
 }
 

@@ -452,10 +452,181 @@ static void test_rope_flash_attn() {
     HIP_CHECK(hipFree(d_out));
 }
 
+static void test_fused_vit_phase4b() {
+    std::srand(321);
+    const int M = 5184, K = 1024, N = 4736;
+    const int G_in = K / 64, G_out = N / 64;
+
+    std::vector<uint8_t> h_qa(static_cast<size_t>(M) * (K / 2)), h_qw(static_cast<size_t>(N) * (K / 2));
+    std::vector<__half> h_sa(static_cast<size_t>(M) * G_in), h_sw(static_cast<size_t>(N) * G_in), h_bias(N);
+    for (size_t i = 0; i < h_qa.size(); ++i) h_qa[i] = static_cast<uint8_t>(std::rand() & 0xFF);
+    for (size_t i = 0; i < h_qw.size(); ++i) h_qw[i] = static_cast<uint8_t>(std::rand() & 0xFF);
+    for (size_t i = 0; i < h_sa.size(); ++i) h_sa[i] = __float2half(0.02f + (std::rand() % 10) * 0.005f);
+    for (size_t i = 0; i < h_sw.size(); ++i) h_sw[i] = __float2half(0.02f + (std::rand() % 10) * 0.005f);
+    for (int i = 0; i < N; ++i) h_bias[i] = __float2half(((std::rand() % 40) - 20) * 0.01f);
+
+    uint8_t *d_qa, *d_qw_rm, *d_qw_sw, *d_q_ref, *d_q_fused;
+    __half *d_sa, *d_sw, *d_bias, *d_fc1_tmp, *d_s_ref, *d_s_fused;
+    HIP_CHECK(hipMalloc(&d_qa, h_qa.size()));
+    HIP_CHECK(hipMalloc(&d_qw_rm, h_qw.size()));
+    HIP_CHECK(hipMalloc(&d_qw_sw, h_qw.size()));
+    HIP_CHECK(hipMalloc(&d_sa, h_sa.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_sw, h_sw.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_bias, N * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_fc1_tmp, static_cast<size_t>(M) * N * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_q_ref, static_cast<size_t>(M) * (N / 2)));
+    HIP_CHECK(hipMalloc(&d_s_ref, static_cast<size_t>(M) * G_out * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_q_fused, static_cast<size_t>(M) * (N / 2)));
+    HIP_CHECK(hipMalloc(&d_s_fused, static_cast<size_t>(M) * G_out * sizeof(__half)));
+
+    HIP_CHECK(hipMemcpy(d_qa, h_qa.data(), h_qa.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_qw_rm, h_qw.data(), h_qw.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_sa, h_sa.data(), h_sa.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_sw, h_sw.data(), h_sw.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_bias, h_bias.data(), N * sizeof(__half), hipMemcpyHostToDevice));
+    halo_swizzle_w4_weights(d_qw_rm, d_qw_sw, N, K, 0);
+
+    halo_w4a4_convrot_gemm_f16(d_qa, d_sa, d_qw_sw, d_sw, d_bias, nullptr, d_fc1_tmp, M, N, K, 0);
+    halo_fused_gelu_wht64_q4(d_fc1_tmp, d_q_ref, d_s_ref, M, N, 0);
+    halo_w4a4_convrot_gemm_gelu_wht64_q4(d_qa, d_sa, d_qw_sw, d_sw, d_bias, d_q_fused, d_s_fused, M, N, K, 0);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    const int ROWS = M;
+    std::vector<uint8_t> qr(static_cast<size_t>(ROWS) * (N / 2)), qf(static_cast<size_t>(ROWS) * (N / 2));
+    std::vector<__half> sr(static_cast<size_t>(ROWS) * G_out), sf(static_cast<size_t>(ROWS) * G_out);
+    HIP_CHECK(hipMemcpy(qr.data(), d_q_ref, qr.size(), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(qf.data(), d_q_fused, qf.size(), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(sr.data(), d_s_ref, sr.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(sf.data(), d_s_fused, sf.size() * sizeof(__half), hipMemcpyDeviceToHost));
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int r = 0; r < ROWS; ++r) {
+        for (int g = 0; g < G_out; ++g) {
+            float sc_r = __half2float(sr[static_cast<size_t>(r) * G_out + g]);
+            float sc_f = __half2float(sf[static_cast<size_t>(r) * G_out + g]);
+            for (int p = 0; p < 32; ++p) {
+                uint8_t br = qr[static_cast<size_t>(r) * (N / 2) + g * 32 + p];
+                uint8_t bf = qf[static_cast<size_t>(r) * (N / 2) + g * 32 + p];
+                float r0 = unpack_lo(br) * sc_r, f0 = unpack_lo(bf) * sc_f;
+                float r1 = unpack_hi(br) * sc_r, f1 = unpack_hi(bf) * sc_f;
+                dot += r0 * f0 + r1 * f1;
+                na += r0 * r0 + r1 * r1;
+                nb += f0 * f0 + f1 * f1;
+            }
+        }
+    }
+    double fc1_cos = dot / (std::sqrt(na) * std::sqrt(nb));
+
+    struct Fc1Ctx { const uint8_t *qa, *qw; const __half *sa, *sw, *bias; uint8_t* q_out; __half *s_out, *tmp; int M, N, K; }
+        fctx{d_qa, d_qw_sw, d_sa, d_sw, d_bias, d_q_fused, d_s_fused, d_fc1_tmp, M, N, K};
+    float ms_unfused = bench_hip([](void* p) {
+        auto* c = static_cast<Fc1Ctx*>(p);
+        halo_w4a4_convrot_gemm_f16(c->qa, c->sa, c->qw, c->sw, c->bias, nullptr, c->tmp, c->M, c->N, c->K, 0);
+        halo_fused_gelu_wht64_q4(c->tmp, c->q_out, c->s_out, c->M, c->N, 0);
+    }, &fctx);
+    float ms_fused = bench_hip([](void* p) {
+        auto* c = static_cast<Fc1Ctx*>(p);
+        halo_w4a4_convrot_gemm_gelu_wht64_q4(c->qa, c->sa, c->qw, c->sw, c->bias, c->q_out, c->s_out, c->M, c->N, c->K, 0);
+    }, &fctx);
+    printf("fc1+gelu+wht64+q4 fused (all %d rows): cos_sim=%.8f | unfused=%.4f ms vs fused=%.4f ms (%.2fx)\n",
+           ROWS, fc1_cos, ms_unfused, ms_fused, ms_unfused / ms_fused);
+    if (fc1_cos < 0.99999) {
+        fprintf(stderr, "Fused FC1 parity FAILED!\n");
+        std::exit(1);
+    }
+
+    HIP_CHECK(hipFree(d_qa)); HIP_CHECK(hipFree(d_qw_rm)); HIP_CHECK(hipFree(d_qw_sw));
+    HIP_CHECK(hipFree(d_sa)); HIP_CHECK(hipFree(d_sw)); HIP_CHECK(hipFree(d_bias));
+    HIP_CHECK(hipFree(d_fc1_tmp));
+    HIP_CHECK(hipFree(d_q_ref)); HIP_CHECK(hipFree(d_s_ref));
+    HIP_CHECK(hipFree(d_q_fused)); HIP_CHECK(hipFree(d_s_fused));
+
+    // Parity & speed for apply_rope + flash_attn_preroped_wht64_q4
+    const int H = 72, W = 72, HW = H * W, HEADS = 16, D = 64, E = HEADS * D;
+    std::vector<__half> h_qkv(static_cast<size_t>(HW) * 3 * E);
+    for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = __float2half(((std::rand() % 200) - 100) * 0.01f);
+    __half *d_qkv, *d_qkv_roped, *d_out, *d_sa_r, *d_sa_f;
+    uint8_t *d_qa_r, *d_qa_f;
+    float* d_freqs;
+    HIP_CHECK(hipMalloc(&d_qkv, h_qkv.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_qkv_roped, h_qkv.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_out, static_cast<size_t>(HW) * E * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_qa_r, static_cast<size_t>(HW) * (E / 2)));
+    HIP_CHECK(hipMalloc(&d_sa_r, static_cast<size_t>(HW) * HEADS * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&d_qa_f, static_cast<size_t>(HW) * (E / 2)));
+    HIP_CHECK(hipMalloc(&d_sa_f, static_cast<size_t>(HW) * HEADS * sizeof(__half)));
+    HIP_CHECK(hipMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(__half), hipMemcpyHostToDevice));
+
+    for (int win_sz : {24, 0}) {
+        int seq_len = (win_sz > 0) ? (win_sz * win_sz) : HW;
+        std::vector<float> h_freqs(static_cast<size_t>(seq_len) * 32 * 2);
+        for (int t = 0; t < seq_len; ++t) {
+            for (int p = 0; p < 32; ++p) {
+                float ang = (t * 0.013f) + (p * 0.17f);
+                h_freqs[(t * 32 + p) * 2 + 0] = std::cos(ang);
+                h_freqs[(t * 32 + p) * 2 + 1] = std::sin(ang);
+            }
+        }
+        HIP_CHECK(hipMalloc(&d_freqs, h_freqs.size() * sizeof(float)));
+        HIP_CHECK(hipMemcpy(d_freqs, h_freqs.data(), h_freqs.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_qkv_roped, d_qkv, h_qkv.size() * sizeof(__half), hipMemcpyDeviceToDevice));
+
+        halo_rope_flash_attn_f16(d_qkv, d_freqs, d_out, H, W, HEADS, D, win_sz, 0);
+        halo_fused_wht64_q4(d_out, d_qa_r, d_sa_r, HW, E, 0);
+        halo_apply_rope_qk_inplace_f16(d_qkv_roped, d_freqs, H, W, HEADS, D, win_sz, 0);
+        halo_flash_attn_preroped_wht64_q4_f16(d_qkv_roped, d_qa_f, d_sa_f, H, W, HEADS, D, win_sz, 0);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<uint8_t> qar(static_cast<size_t>(HW) * (E / 2)), qaf(static_cast<size_t>(HW) * (E / 2));
+        std::vector<__half> sar(static_cast<size_t>(HW) * HEADS), saf(static_cast<size_t>(HW) * HEADS);
+        HIP_CHECK(hipMemcpy(qar.data(), d_qa_r, qar.size(), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(qaf.data(), d_qa_f, qaf.size(), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(sar.data(), d_sa_r, sar.size() * sizeof(__half), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(saf.data(), d_sa_f, saf.size() * sizeof(__half), hipMemcpyDeviceToHost));
+
+        double ad = 0.0, aa = 0.0, ab = 0.0;
+        for (int r = 0; r < HW; ++r) {
+            for (int h = 0; h < HEADS; ++h) {
+                float sr_v = __half2float(sar[static_cast<size_t>(r) * HEADS + h]);
+                float sf_v = __half2float(saf[static_cast<size_t>(r) * HEADS + h]);
+                for (int p = 0; p < 32; ++p) {
+                    uint8_t br = qar[static_cast<size_t>(r) * (E / 2) + h * 32 + p];
+                    uint8_t bf = qaf[static_cast<size_t>(r) * (E / 2) + h * 32 + p];
+                    float v0r = unpack_lo(br) * sr_v, v0f = unpack_lo(bf) * sf_v;
+                    float v1r = unpack_hi(br) * sr_v, v1f = unpack_hi(bf) * sf_v;
+                    ad += v0r * v0f + v1r * v1f;
+                    aa += v0r * v0r + v1r * v1r;
+                    ab += v0f * v0f + v1f * v1f;
+                }
+            }
+        }
+        double acos = ad / (std::sqrt(aa) * std::sqrt(ab));
+
+        struct RActx { __half* qkv; const float* freqs; uint8_t* qa; __half* sa; int H, W, HEADS, D, win; }
+            ractx{d_qkv_roped, d_freqs, d_qa_f, d_sa_f, H, W, HEADS, D, win_sz};
+        float ms_r = bench_hip([](void* p) {
+            auto* c = static_cast<RActx*>(p);
+            halo_apply_rope_qk_inplace_f16(c->qkv, c->freqs, c->H, c->W, c->HEADS, c->D, c->win, 0);
+            halo_flash_attn_preroped_wht64_q4_f16(c->qkv, c->qa, c->sa, c->H, c->W, c->HEADS, c->D, c->win, 0);
+        }, &ractx);
+        printf("rope+attn+wht64+q4 fused (win=%d, all %d rows): cos_sim=%.8f | %.4f ms\n", win_sz, HW, acos, ms_r);
+        if (acos < 0.99999) {
+            fprintf(stderr, "Fused RoPE Attn parity FAILED!\n");
+            std::exit(1);
+        }
+        HIP_CHECK(hipFree(d_freqs));
+    }
+
+    HIP_CHECK(hipFree(d_qkv)); HIP_CHECK(hipFree(d_qkv_roped)); HIP_CHECK(hipFree(d_out));
+    HIP_CHECK(hipFree(d_qa_r)); HIP_CHECK(hipFree(d_sa_r));
+    HIP_CHECK(hipFree(d_qa_f)); HIP_CHECK(hipFree(d_sa_f));
+}
+
 int main() {
     test_fused_hadamard_q4();
     test_w4a4_iu4_gemm();
     test_rope_flash_attn();
+    test_fused_vit_phase4b();
     printf("STEP 2, 3, 4 KERNEL TESTS PASSED!\n");
     return 0;
 }

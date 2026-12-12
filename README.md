@@ -22,21 +22,21 @@ Rust axum server: REST + WebSocket, LRU session cache, cached text embeddings, R
 
 | Metric | Result |
 |---|---|
-| ViT trunk only (median) | 208.178 ms |
-| Session create (upload + encode), multipart RTT | 232.809 ms |
-| Click → mask, no filter (mean, full-res) | 10.86 ms |
-| Click → mask, 4K guided filter (mean) | 22.816 ms |
-| WebSocket click RTT (2K) | 8.771 ms |
-| ROI refine (opt-in) | 287.328 ms |
-| Text detect, cached prompt (mean) | 104.513 ms |
+| ViT trunk only (median) | 198.276 ms |
+| Session create (upload + encode), multipart RTT | 229.856 ms |
+| Click → mask, no filter (mean, full-res) | 3.914 ms |
+| Click → mask, 4K guided filter (mean) | 10.884 ms |
+| WebSocket click RTT (2K, raw / guided filter) | 5.025 / 11.443 ms |
+| ROI refine (opt-in) | 278.370 ms |
+| Text detect, cached prompt (mean) | 69.646 ms |
 
 Quality vs FP16 PyTorch, mask IoU through the full HTTP stack:
 
 | Task | Mean | Min |
 |---|---|---|
-| Clicks (PVS) | 0.98821 | 0.97752 |
-| ROI refine | 0.99078 | 0.97907 |
-| Text (PCS) | 0.98568 | 0.94953 |
+| Clicks (PVS) | 0.98876 | 0.97857 |
+| ROI refine | 0.99296 | 0.98528 |
+| Text (PCS) | 0.98725 | 0.96219 |
 
 ### Comparison vs. Standard ROCm PyTorch
 
@@ -44,20 +44,20 @@ Benchmarked on the same Strix Halo machine (`library`, Radeon 8060S `gfx1151`, R
 
 | Metric | ROCm PyTorch (`facebook/sam3.1`) | `sam31-halo` | Delta |
 |---|---:|---:|---|
-| ViT-H/14 trunk (`1008×1008`) | `336.16 ms` FP16 autocast / `310.26 ms` FP16 pure cast / `303.78 ms` BF16 | **`208.18 ms`** median | **1.46× – 1.61× faster** |
-| ViT + Dual FPN necks | `369.97 ms` FP16 / `340.93 ms` BF16 | **`253.51 ms`** (`w4a4_convrot`) / **`248.79 ms`** (`hybrid`) | **1.34× – 1.49× faster** |
-| PVS click decode, 1-pt multimask (kernel) | `5.87 ms` FP16 / `6.30 ms` BF16 | **`2.17 ms`** | **2.7× – 2.9× faster** |
-| PVS click decode, 3-pt (kernel) | `4.27 ms` FP16 / `4.53 ms` BF16 | **`2.23 ms`** | **1.9× – 2.0× faster** |
-| 2K/4K two-stage ROI refine (E2E) | `427 – 434 ms` (in-process) | **`287.33 ms`** mean (HTTP) | **~1.5× faster** |
-| PCS CLIP text encode (uncached) | **`8.56 ms`** FP16 / `9.93 ms` BF16 | `13.73 ms` (`0 ms` cached) | PyTorch 1.6× faster cold |
-| PCS DETR + seg head (cached text) | **`50.36 ms`** FP16 / `53.16 ms` BF16 | `64.43 ms` (`5` masks) | Combined encode+PCS faster in `sam31-halo` |
+| ViT-H/14 trunk (`1008×1008`) | `336.16 ms` FP16 autocast / `310.26 ms` FP16 pure cast / `303.78 ms` BF16 | **`198.28 ms`** median (min `196.60 ms`) | **1.53× – 1.70× faster** |
+| ViT + Dual FPN necks | `369.97 ms` FP16 / `340.93 ms` BF16 | **`224.05 ms`** (`w4a4_convrot`, min `222.92 ms`) | **1.52× – 1.65× faster** |
+| PVS click decode, 1-pt multimask (kernel) | `5.87 ms` FP16 / `6.30 ms` BF16 | **`2.19 ms`** | **2.7× – 2.9× faster** |
+| PVS click decode, 3-pt (kernel) | `4.27 ms` FP16 / `4.53 ms` BF16 | **`2.27 ms`** | **1.9× – 2.0× faster** |
+| 2K/4K two-stage ROI refine (E2E) | `427 – 434 ms` (in-process) | **`278.37 ms`** mean (HTTP) | **~1.54× faster** |
+| PCS CLIP text encode (uncached) | **`8.56 ms`** FP16 / `9.93 ms` BF16 | `11.03 ms` (`0 ms` cached) | PyTorch 1.29× faster cold |
+| PCS DETR + seg head (cached text) | `50.36 ms` FP16 / `53.16 ms` BF16 | **`47.30 ms`** (`5` masks) | **`1.06× – 1.12× faster`** |
 | Docker image size | `26.7 GB` (`rocm/pytorch`) | **`1.01 GB`** | **~26× smaller** |
 | Runtime weights | `3.50 GB` (`sam3.1_multiplex.pt`) | **`272 MB`** (PVS) / **`1.01 GB`** (PVS+PCS) | **3.5× – 12.9× smaller** |
 | `gfx1151` MIOpen stability | Crashes unless `MIOPEN_DEBUG_CONV_WINOGRAD=0` | No MIOpen used | Zero workaround |
 
 *Baseline scope note: compares against eager in-process ROCm PyTorch (not `torch.compile`, ONNX Runtime/MIGraphX, or a Python HTTP server wrapper); `sam31-halo` ROI latency includes full HTTP round-trip and RLE encoding.*
 
-Details: [bench/phase1_report.md](bench/phase1_report.md), [bench/phase2_report.md](bench/phase2_report.md), [bench/phase3_report.md](bench/phase3_report.md).
+Details: [bench/phase1_report.md](bench/phase1_report.md), [bench/phase2_report.md](bench/phase2_report.md), [bench/phase3_report.md](bench/phase3_report.md), [bench/phase4_report.md](bench/phase4_report.md).
 
 ## Model weights
 
