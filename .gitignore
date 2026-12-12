@@ -18,6 +18,13 @@ venv/
 __pycache__/
 *.pyc
 *.pyo
+*.o
+*.a
+*.raw
+kernels/test_wmma_isa
+kernels/test_kernels
+kernels/test_step*
+kernels/bench_vit_e2e
 
 # Benchmark & scratch outputs
 bench_outputs/
