@@ -1,0 +1,96 @@
+{
+  "format_version": "1.0",
+  "base_model": "facebook/sam3.1",
+  "source_checkpoint": "sam3.1_multiplex.pt",
+  "quant_method": "convrot_w4a4_per_group",
+  "default_group_size": 64,
+  "hadamard_type": "normalized_sylvester_rht",
+  "weight_layout": {
+    "qweight_dtype": "uint8",
+    "packing": "2_signed_int4_per_byte_low_even_high_odd",
+    "qrange": [
+      -8,
+      7
+    ],
+    "scales_dtype": "float16",
+    "scales_granularity": "per_group",
+    "scales_shape": "[out_features, in_features // group_size]",
+    "scale_calibration": "mse_grid_search_0.75_to_1.00"
+  },
+  "activation_quant": {
+    "transform": "online_block_hadamard_along_k",
+    "quant": "dynamic_per_token_group_symmetric_int4",
+    "qrange": [
+      -8,
+      7
+    ],
+    "formula": "scale_a[m, g] = absmax(x_rot[m, g, :]) / 7.0; q_a = clamp(round(x_rot / scale_a), -8, 7)"
+  },
+  "complex_buffers": {
+    "freqs_cis": "stored as float32 real-view [..., 2] via torch.view_as_real"
+  },
+  "global_attention_blocks": [
+    7,
+    15,
+    23,
+    31
+  ],
+  "modules": {
+    "vision_w4a4_convrot_g64": {
+      "file": "sam3.1_vision_w4a4_convrot.safetensors",
+      "group_size": 64,
+      "skipped_blocks": [],
+      "quantized_linear_count": 128,
+      "mean_rot_mse": 6.32e-06,
+      "tensor_count": 584,
+      "total_bytes": 276710400
+    },
+    "vision_w4a4_convrot_g128": {
+      "file": "sam3.1_vision_w4a4_convrot_g128.safetensors",
+      "group_size": 128,
+      "skipped_blocks": [],
+      "quantized_linear_count": 128,
+      "mean_rot_mse": 7.2e-06,
+      "tensor_count": 584,
+      "total_bytes": 269763584
+    },
+    "vision_hybrid_w4a4_fp16global_g64": {
+      "file": "sam3.1_vision_hybrid_w4a4_fp16global.safetensors",
+      "group_size": 64,
+      "skipped_blocks": [
+        7,
+        15,
+        23,
+        31
+      ],
+      "quantized_linear_count": 112,
+      "mean_rot_mse": 6.37e-06,
+      "tensor_count": 568,
+      "total_bytes": 358335488
+    },
+    "vision_hybrid_w4a4_fp16global_g128": {
+      "file": "sam3.1_vision_hybrid_w4a4_fp16global_g128.safetensors",
+      "group_size": 128,
+      "skipped_blocks": [
+        7,
+        15,
+        23,
+        31
+      ],
+      "quantized_linear_count": 112,
+      "mean_rot_mse": 7.25e-06,
+      "tensor_count": 568,
+      "total_bytes": 352257024
+    },
+    "pvs_fp16": {
+      "file": "sam3.1_pvs_fp16.safetensors",
+      "tensor_count": 149,
+      "total_bytes": 8443682
+    },
+    "pcs_fp16": {
+      "file": "sam3.1_pcs_fp16.safetensors",
+      "tensor_count": 692,
+      "total_bytes": 772939884
+    }
+  }
+}

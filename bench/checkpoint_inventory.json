@@ -1,0 +1,964 @@
+{
+  "checkpoint_path": "/work/raw_model/sam3.1_multiplex.pt",
+  "file_size_bytes": 3502755717,
+  "top_type": "dict",
+  "top_keys": [
+    "tracker.model.maskmem_tpos_enc",
+    "tracker.model.interactivity_no_mem_embed",
+    "tracker.model.no_obj_embed_spatial",
+    "tracker.model.output_valid_embed",
+    "tracker.model.output_invalid_embed",
+    "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_0.weight",
+    "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_0.bias",
+    "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_1.weight",
+    "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_1.bias",
+    "detector.backbone.vision_backbone.interactive_convs.0.conv_1x1.weight",
+    "detector.backbone.vision_backbone.interactive_convs.0.conv_1x1.bias",
+    "detector.backbone.vision_backbone.interactive_convs.0.conv_3x3.weight",
+    "detector.backbone.vision_backbone.interactive_convs.0.conv_3x3.bias",
+    "detector.backbone.vision_backbone.interactive_convs.1.dconv_2x2.weight",
+    "detector.backbone.vision_backbone.interactive_convs.1.dconv_2x2.bias",
+    "detector.backbone.vision_backbone.interactive_convs.1.conv_1x1.weight",
+    "detector.backbone.vision_backbone.interactive_convs.1.conv_1x1.bias",
+    "detector.backbone.vision_backbone.interactive_convs.1.conv_3x3.weight",
+    "detector.backbone.vision_backbone.interactive_convs.1.conv_3x3.bias",
+    "detector.backbone.vision_backbone.interactive_convs.2.conv_1x1.weight"
+  ],
+  "wrapped_in_model_key": false,
+  "total_tensors": 1623,
+  "total_params": 874365676,
+  "total_params_m": 874.366,
+  "total_bytes_in_ckpt": 3502181296,
+  "top_prefixes": [
+    "detector",
+    "tracker"
+  ],
+  "prefix_counts": {
+    "detector.backbone": {
+      "tensors": 769,
+      "params": 821990912
+    },
+    "detector.dot_prod_scoring": {
+      "tensors": 10,
+      "params": 1182976
+    },
+    "detector.geometry_encoder": {
+      "tensors": 76,
+      "params": 8215808
+    },
+    "detector.segmentation_head": {
+      "tensors": 28,
+      "params": 2298881
+    },
+    "detector.transformer": {
+      "tensors": 283,
+      "params": 21047605
+    },
+    "tracker.model": {
+      "tensors": 457,
+      "params": 19629494
+    }
+  },
+  "buckets": {
+    "vision_vit_blocks": {
+      "tensors": 416,
+      "params": 446222336,
+      "params_m": 446.222,
+      "size_fp32_mb": 1702.2,
+      "size_fp16_mb": 851.1,
+      "dtypes": [
+        "torch.complex64",
+        "torch.float32"
+      ]
+    },
+    "pcs_clip_text_encoder": {
+      "tensors": 295,
+      "params": 353724672,
+      "params_m": 353.725,
+      "size_fp32_mb": 1349.35,
+      "size_fp16_mb": 674.68,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "vision_backbone_stem_pos": {
+      "tensors": 40,
+      "params": 15094272,
+      "params_m": 15.094,
+      "size_fp32_mb": 57.58,
+      "size_fp16_mb": 28.79,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "pcs_detr_decoder": {
+      "tensors": 175,
+      "params": 11575093,
+      "params_m": 11.575,
+      "size_fp32_mb": 44.16,
+      "size_fp16_mb": 22.08,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "pcs_detr_encoder": {
+      "tensors": 108,
+      "params": 9472512,
+      "params_m": 9.473,
+      "size_fp32_mb": 36.13,
+      "size_fp16_mb": 18.07,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "pvs_mask_decoder": {
+      "tensors": 256,
+      "params": 8309097,
+      "params_m": 8.309,
+      "size_fp32_mb": 31.7,
+      "size_fp16_mb": 15.85,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "pcs_geometry_encoder": {
+      "tensors": 76,
+      "params": 8215808,
+      "params_m": 8.216,
+      "size_fp32_mb": 31.34,
+      "size_fp16_mb": 15.67,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "vision_fpn_neck": {
+      "tensors": 18,
+      "params": 6949632,
+      "params_m": 6.95,
+      "size_fp32_mb": 26.51,
+      "size_fp16_mb": 13.26,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "tracker_other": {
+      "tensors": 125,
+      "params": 6850304,
+      "params_m": 6.85,
+      "size_fp32_mb": 26.13,
+      "size_fp16_mb": 13.07,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "video_memory_modules": {
+      "tensors": 41,
+      "params": 3932929,
+      "params_m": 3.933,
+      "size_fp32_mb": 15.0,
+      "size_fp16_mb": 7.5,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "pcs_segmentation_head": {
+      "tensors": 28,
+      "params": 2298881,
+      "params_m": 2.299,
+      "size_fp32_mb": 8.77,
+      "size_fp16_mb": 4.38,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "pcs_scoring_and_heads": {
+      "tensors": 10,
+      "params": 1182976,
+      "params_m": 1.183,
+      "size_fp32_mb": 4.51,
+      "size_fp16_mb": 2.26,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "video_obj_ptr_and_tokens": {
+      "tensors": 18,
+      "params": 530688,
+      "params_m": 0.531,
+      "size_fp32_mb": 2.02,
+      "size_fp16_mb": 1.01,
+      "dtypes": [
+        "torch.float32"
+      ]
+    },
+    "pvs_prompt_encoder": {
+      "tensors": 17,
+      "params": 6476,
+      "params_m": 0.006,
+      "size_fp32_mb": 0.02,
+      "size_fp16_mb": 0.01,
+      "dtypes": [
+        "torch.float32"
+      ]
+    }
+  },
+  "vit_linears_summary": {
+    "linear_count": 128,
+    "all_in_div64": true,
+    "all_in_div128": true,
+    "all_wmma16_aligned": true,
+    "unique_shapes": [
+      [
+        1024,
+        1024
+      ],
+      [
+        1024,
+        4736
+      ],
+      [
+        3072,
+        1024
+      ],
+      [
+        4736,
+        1024
+      ]
+    ],
+    "sample_block0": [
+      {
+        "key": "detector.backbone.vision_backbone.trunk.blocks.0.attn.proj.weight",
+        "shape": [
+          1024,
+          1024
+        ],
+        "dtype": "torch.float32",
+        "div64": true,
+        "div128": true,
+        "out_div16": true,
+        "in_div16": true
+      },
+      {
+        "key": "detector.backbone.vision_backbone.trunk.blocks.0.attn.qkv.weight",
+        "shape": [
+          3072,
+          1024
+        ],
+        "dtype": "torch.float32",
+        "div64": true,
+        "div128": true,
+        "out_div16": true,
+        "in_div16": true
+      },
+      {
+        "key": "detector.backbone.vision_backbone.trunk.blocks.0.mlp.fc1.weight",
+        "shape": [
+          4736,
+          1024
+        ],
+        "dtype": "torch.float32",
+        "div64": true,
+        "div128": true,
+        "out_div16": true,
+        "in_div16": true
+      },
+      {
+        "key": "detector.backbone.vision_backbone.trunk.blocks.0.mlp.fc2.weight",
+        "shape": [
+          1024,
+          4736
+        ],
+        "dtype": "torch.float32",
+        "div64": true,
+        "div128": true,
+        "out_div16": true,
+        "in_div16": true
+      }
+    ]
+  },
+  "pvs_key_count": 273,
+  "pvs_keys_sample": [
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.conv_s0.bias",
+      "shape": [
+        32
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.conv_s0.weight",
+      "shape": [
+        32,
+        256,
+        1,
+        1
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.conv_s1.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.conv_s1.weight",
+      "shape": [
+        64,
+        256,
+        1,
+        1
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.0.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.0.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.1.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.1.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.2.bias",
+      "shape": [
+        4
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.2.weight",
+      "shape": [
+        4,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.iou_token.weight",
+      "shape": [
+        1,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.mask_tokens.weight",
+      "shape": [
+        4,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.obj_score_token.weight",
+      "shape": [
+        1,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.0.layers.0.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.0.layers.0.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.0.layers.1.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.0.layers.1.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.0.layers.2.bias",
+      "shape": [
+        32
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.0.layers.2.weight",
+      "shape": [
+        32,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.1.layers.0.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.1.layers.0.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.1.layers.1.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.1.layers.1.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.1.layers.2.bias",
+      "shape": [
+        32
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.1.layers.2.weight",
+      "shape": [
+        32,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.2.layers.0.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.2.layers.0.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.2.layers.1.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.2.layers.1.weight",
+      "shape": [
+        256,
+        256
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.2.layers.2.bias",
+      "shape": [
+        32
+      ],
+      "dtype": "torch.float32"
+    }
+  ],
+  "ref_sam3_compatibility": {
+    "sam3_file": "/work/ref_sam3/sam3/__init__.py",
+    "SAM3InteractiveImagePredictor_methods": [
+      "T_destination",
+      "add_module",
+      "apply",
+      "bfloat16",
+      "buffers",
+      "call_super_init",
+      "children",
+      "compile",
+      "cpu",
+      "cuda",
+      "device",
+      "double",
+      "dump_patches",
+      "eval",
+      "extra_repr",
+      "float",
+      "forward",
+      "get_buffer",
+      "get_extra_state",
+      "get_image_embedding",
+      "get_parameter",
+      "get_submodule",
+      "half",
+      "ipu",
+      "load_state_dict",
+      "modules",
+      "mtia",
+      "named_buffers",
+      "named_children",
+      "named_modules",
+      "named_parameters",
+      "parameters",
+      "predict",
+      "predict_batch",
+      "register_backward_hook",
+      "register_buffer",
+      "register_forward_hook",
+      "register_forward_pre_hook",
+      "register_full_backward_hook",
+      "register_full_backward_pre_hook",
+      "register_load_state_dict_post_hook",
+      "register_load_state_dict_pre_hook",
+      "register_module",
+      "register_parameter",
+      "register_state_dict_post_hook",
+      "register_state_dict_pre_hook",
+      "requires_grad_",
+      "reset_predictor",
+      "set_extra_state",
+      "set_image",
+      "set_image_batch",
+      "set_submodule",
+      "share_memory",
+      "state_dict",
+      "to",
+      "to_empty",
+      "train",
+      "type",
+      "xpu",
+      "zero_grad"
+    ],
+    "SAM3InteractiveImagePredictor_predict_sig": "(self, point_coords: Optional[numpy.ndarray] = None, point_labels: Optional[numpy.ndarray] = None, box: Optional[numpy.ndarray] = None, mask_input: Optional[numpy.ndarray] = None, multimask_output: bool = True, return_logits: bool = False, normalize_coords=True) -> Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]",
+    "pcs_image_model_load": {
+      "mapped_keys": 1130,
+      "missing_count": 4,
+      "missing_sample": [
+        "backbone.vision_backbone.convs.3.conv_1x1.weight",
+        "backbone.vision_backbone.convs.3.conv_1x1.bias",
+        "backbone.vision_backbone.convs.3.conv_3x3.weight",
+        "backbone.vision_backbone.convs.3.conv_3x3.bias"
+      ],
+      "unexpected_count": 0,
+      "unexpected_sample": []
+    },
+    "multiplex_model_raw_load": {
+      "missing_count": 931,
+      "missing_sample": [
+        "maskmem_tpos_enc",
+        "interactivity_no_mem_embed",
+        "no_obj_embed_spatial",
+        "output_valid_embed",
+        "output_invalid_embed",
+        "backbone.vision_backbone.trunk.pos_embed",
+        "backbone.vision_backbone.trunk.patch_embed.proj.weight",
+        "backbone.vision_backbone.trunk.blocks.0.norm1.weight",
+        "backbone.vision_backbone.trunk.blocks.0.norm1.bias",
+        "backbone.vision_backbone.trunk.blocks.0.attn.freqs_cis",
+        "backbone.vision_backbone.trunk.blocks.0.attn.qkv.weight",
+        "backbone.vision_backbone.trunk.blocks.0.attn.qkv.bias",
+        "backbone.vision_backbone.trunk.blocks.0.attn.proj.weight",
+        "backbone.vision_backbone.trunk.blocks.0.attn.proj.bias",
+        "backbone.vision_backbone.trunk.blocks.0.norm2.weight",
+        "backbone.vision_backbone.trunk.blocks.0.norm2.bias",
+        "backbone.vision_backbone.trunk.blocks.0.mlp.fc1.weight",
+        "backbone.vision_backbone.trunk.blocks.0.mlp.fc1.bias",
+        "backbone.vision_backbone.trunk.blocks.0.mlp.fc2.weight",
+        "backbone.vision_backbone.trunk.blocks.0.mlp.fc2.bias"
+      ],
+      "unexpected_count": 1623,
+      "unexpected_sample": [
+        "tracker.model.maskmem_tpos_enc",
+        "tracker.model.interactivity_no_mem_embed",
+        "tracker.model.no_obj_embed_spatial",
+        "tracker.model.output_valid_embed",
+        "tracker.model.output_invalid_embed",
+        "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_0.weight",
+        "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_0.bias",
+        "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_1.weight",
+        "detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_1.bias",
+        "detector.backbone.vision_backbone.interactive_convs.0.conv_1x1.weight",
+        "detector.backbone.vision_backbone.interactive_convs.0.conv_1x1.bias",
+        "detector.backbone.vision_backbone.interactive_convs.0.conv_3x3.weight",
+        "detector.backbone.vision_backbone.interactive_convs.0.conv_3x3.bias",
+        "detector.backbone.vision_backbone.interactive_convs.1.dconv_2x2.weight",
+        "detector.backbone.vision_backbone.interactive_convs.1.dconv_2x2.bias",
+        "detector.backbone.vision_backbone.interactive_convs.1.conv_1x1.weight",
+        "detector.backbone.vision_backbone.interactive_convs.1.conv_1x1.bias",
+        "detector.backbone.vision_backbone.interactive_convs.1.conv_3x3.weight",
+        "detector.backbone.vision_backbone.interactive_convs.1.conv_3x3.bias",
+        "detector.backbone.vision_backbone.interactive_convs.2.conv_1x1.weight"
+      ]
+    }
+  },
+  "config_top_keys": [
+    "architectures",
+    "assoc_iou_thresh",
+    "decrease_trk_keep_alive_for_empty_masklets",
+    "det_nms_thresh",
+    "detector_config",
+    "dtype",
+    "fill_hole_area",
+    "high_conf_thresh",
+    "high_iou_thresh",
+    "hotstart_delay",
+    "hotstart_dup_thresh",
+    "hotstart_unmatch_thresh",
+    "init_trk_keep_alive",
+    "initializer_range",
+    "low_res_mask_size",
+    "max_num_objects",
+    "max_trk_keep_alive",
+    "min_trk_keep_alive",
+    "model_type",
+    "new_det_thresh",
+    "recondition_every_nth_frame",
+    "recondition_on_trk_masks",
+    "score_threshold_detection",
+    "suppress_overlapping_based_on_recent_occlusion_threshold",
+    "suppress_unmatched_only_within_hotstart",
+    "tracker_config",
+    "transformers_version",
+    "trk_assoc_iou_thresh"
+  ],
+  "sample_keys": [
+    {
+      "key": "detector.backbone.language_backbone.encoder.ln_final.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.ln_final.weight",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.positional_embedding",
+      "shape": [
+        32,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.text_projection",
+      "shape": [
+        1024,
+        512
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.token_embedding.weight",
+      "shape": [
+        49408,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.attn.in_proj_bias",
+      "shape": [
+        3072
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.attn.in_proj_weight",
+      "shape": [
+        3072,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.attn.out_proj.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.attn.out_proj.weight",
+      "shape": [
+        1024,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.ln_1.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.ln_1.weight",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.ln_2.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.ln_2.weight",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.mlp.c_fc.bias",
+      "shape": [
+        4096
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.mlp.c_fc.weight",
+      "shape": [
+        4096,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.mlp.c_proj.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.0.mlp.c_proj.weight",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.attn.in_proj_bias",
+      "shape": [
+        3072
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.attn.in_proj_weight",
+      "shape": [
+        3072,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.attn.out_proj.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.attn.out_proj.weight",
+      "shape": [
+        1024,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.ln_1.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.ln_1.weight",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.ln_2.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.ln_2.weight",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.mlp.c_fc.bias",
+      "shape": [
+        4096
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.mlp.c_fc.weight",
+      "shape": [
+        4096,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.mlp.c_proj.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.1.mlp.c_proj.weight",
+      "shape": [
+        1024,
+        4096
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.attn.in_proj_bias",
+      "shape": [
+        3072
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.attn.in_proj_weight",
+      "shape": [
+        3072,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.attn.out_proj.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.attn.out_proj.weight",
+      "shape": [
+        1024,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.ln_1.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.ln_1.weight",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.ln_2.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.ln_2.weight",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.mlp.c_fc.bias",
+      "shape": [
+        4096
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.mlp.c_fc.weight",
+      "shape": [
+        4096,
+        1024
+      ],
+      "dtype": "torch.float32"
+    },
+    {
+      "key": "detector.backbone.language_backbone.encoder.transformer.resblocks.10.mlp.c_proj.bias",
+      "shape": [
+        1024
+      ],
+      "dtype": "torch.float32"
+    }
+  ]
+}

@@ -1,0 +1,572 @@
+{
+  "variants": {
+    "w4a4_convrot_g64": {
+      "quantized_linears": 128,
+      "group_size": 64,
+      "file_size_mb": 263.96,
+      "pvs_mean_iou": 0.99339,
+      "pvs_min_iou": 0.98791,
+      "roi_mean_iou": 0.99003,
+      "roi_min_iou": 0.97934,
+      "pcs_mean_iou": 0.97205,
+      "pcs_min_iou": 0.82478,
+      "cases": {
+        "truck_1800": {
+          "pvs": {
+            "truck_1pt": {
+              "iou_vs_fp16": 0.99606,
+              "score": 0.9878,
+              "gold_score": 0.9873,
+              "roi_iou_vs_fp16": 0.99399
+            },
+            "truck_3pt": {
+              "iou_vs_fp16": 0.99603,
+              "score": 0.98,
+              "gold_score": 0.98
+            },
+            "truck_box": {
+              "iou_vs_fp16": 0.99704,
+              "score": 0.9858,
+              "gold_score": 0.9854
+            }
+          },
+          "pcs": {
+            "truck": {
+              "union_iou_vs_fp16": 0.9983,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.8853,
+              "gold_top_score": 0.8691
+            },
+            "tire": {
+              "union_iou_vs_fp16": 0.9869,
+              "num_det": 4,
+              "gold_num_det": 4,
+              "top_score": 0.9404,
+              "gold_top_score": 0.9365
+            },
+            "person": {
+              "union_iou_vs_fp16": 1.0,
+              "num_det": 0,
+              "gold_num_det": 0,
+              "top_score": 0.0,
+              "gold_top_score": 0.0
+            }
+          }
+        },
+        "cat_2k": {
+          "pvs": {
+            "cat_1pt": {
+              "iou_vs_fp16": 0.99394,
+              "score": 0.98,
+              "gold_score": 0.9795,
+              "roi_iou_vs_fp16": 0.99676
+            },
+            "cat_3pt": {
+              "iou_vs_fp16": 0.99481,
+              "score": 0.9551,
+              "gold_score": 0.9502
+            },
+            "cat_box": {
+              "iou_vs_fp16": 0.99365,
+              "score": 0.9839,
+              "gold_score": 0.9839
+            }
+          },
+          "pcs": {
+            "cat": {
+              "union_iou_vs_fp16": 0.99665,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.957,
+              "gold_top_score": 0.9463
+            },
+            "eye": {
+              "union_iou_vs_fp16": 0.99254,
+              "num_det": 2,
+              "gold_num_det": 2,
+              "top_score": 0.938,
+              "gold_top_score": 0.938
+            },
+            "nose": {
+              "union_iou_vs_fp16": 0.96771,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.8062,
+              "gold_top_score": 0.8228
+            }
+          }
+        },
+        "landscape_4k": {
+          "pvs": {
+            "mountain_1pt": {
+              "iou_vs_fp16": 0.98791,
+              "score": 0.9336,
+              "gold_score": 0.9341,
+              "roi_iou_vs_fp16": 0.97934
+            },
+            "mountain_3pt": {
+              "iou_vs_fp16": 0.99004,
+              "score": 0.9463,
+              "gold_score": 0.9478
+            },
+            "mountain_box": {
+              "iou_vs_fp16": 0.99107,
+              "score": 0.9688,
+              "gold_score": 0.9707
+            }
+          },
+          "pcs": {
+            "mountain": {
+              "union_iou_vs_fp16": 0.99284,
+              "num_det": 6,
+              "gold_num_det": 6,
+              "top_score": 0.6577,
+              "gold_top_score": 0.6196
+            },
+            "lake": {
+              "union_iou_vs_fp16": 0.98876,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.4233,
+              "gold_top_score": 0.3782
+            },
+            "tree": {
+              "union_iou_vs_fp16": 0.82478,
+              "num_det": 40,
+              "gold_num_det": 39,
+              "top_score": 0.5352,
+              "gold_top_score": 0.4778
+            }
+          }
+        }
+      }
+    },
+    "w4a4_convrot_g128": {
+      "quantized_linears": 128,
+      "group_size": 128,
+      "file_size_mb": 257.33,
+      "pvs_mean_iou": 0.99244,
+      "pvs_min_iou": 0.98384,
+      "roi_mean_iou": 0.95695,
+      "roi_min_iou": 0.87675,
+      "pcs_mean_iou": 0.97994,
+      "pcs_min_iou": 0.91513,
+      "cases": {
+        "truck_1800": {
+          "pvs": {
+            "truck_1pt": {
+              "iou_vs_fp16": 0.99606,
+              "score": 0.9878,
+              "gold_score": 0.9873,
+              "roi_iou_vs_fp16": 0.99742
+            },
+            "truck_3pt": {
+              "iou_vs_fp16": 0.99595,
+              "score": 0.9805,
+              "gold_score": 0.98
+            },
+            "truck_box": {
+              "iou_vs_fp16": 0.99672,
+              "score": 0.9863,
+              "gold_score": 0.9854
+            }
+          },
+          "pcs": {
+            "truck": {
+              "union_iou_vs_fp16": 0.99746,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.853,
+              "gold_top_score": 0.8691
+            },
+            "tire": {
+              "union_iou_vs_fp16": 0.98465,
+              "num_det": 4,
+              "gold_num_det": 4,
+              "top_score": 0.936,
+              "gold_top_score": 0.9365
+            },
+            "person": {
+              "union_iou_vs_fp16": 1.0,
+              "num_det": 0,
+              "gold_num_det": 0,
+              "top_score": 0.0,
+              "gold_top_score": 0.0
+            }
+          }
+        },
+        "cat_2k": {
+          "pvs": {
+            "cat_1pt": {
+              "iou_vs_fp16": 0.99464,
+              "score": 0.979,
+              "gold_score": 0.9795,
+              "roi_iou_vs_fp16": 0.99669
+            },
+            "cat_3pt": {
+              "iou_vs_fp16": 0.99536,
+              "score": 0.9546,
+              "gold_score": 0.9502
+            },
+            "cat_box": {
+              "iou_vs_fp16": 0.99424,
+              "score": 0.9829,
+              "gold_score": 0.9839
+            }
+          },
+          "pcs": {
+            "cat": {
+              "union_iou_vs_fp16": 0.99725,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.9546,
+              "gold_top_score": 0.9463
+            },
+            "eye": {
+              "union_iou_vs_fp16": 0.98103,
+              "num_det": 2,
+              "gold_num_det": 2,
+              "top_score": 0.937,
+              "gold_top_score": 0.938
+            },
+            "nose": {
+              "union_iou_vs_fp16": 0.96679,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.8262,
+              "gold_top_score": 0.8228
+            }
+          }
+        },
+        "landscape_4k": {
+          "pvs": {
+            "mountain_1pt": {
+              "iou_vs_fp16": 0.98384,
+              "score": 0.9453,
+              "gold_score": 0.9341,
+              "roi_iou_vs_fp16": 0.87675
+            },
+            "mountain_3pt": {
+              "iou_vs_fp16": 0.98689,
+              "score": 0.9502,
+              "gold_score": 0.9478
+            },
+            "mountain_box": {
+              "iou_vs_fp16": 0.98823,
+              "score": 0.9697,
+              "gold_score": 0.9707
+            }
+          },
+          "pcs": {
+            "mountain": {
+              "union_iou_vs_fp16": 0.99165,
+              "num_det": 7,
+              "gold_num_det": 6,
+              "top_score": 0.6577,
+              "gold_top_score": 0.6196
+            },
+            "lake": {
+              "union_iou_vs_fp16": 0.98552,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.3721,
+              "gold_top_score": 0.3782
+            },
+            "tree": {
+              "union_iou_vs_fp16": 0.91513,
+              "num_det": 38,
+              "gold_num_det": 39,
+              "top_score": 0.4446,
+              "gold_top_score": 0.4778
+            }
+          }
+        }
+      }
+    },
+    "hybrid_w4a4_fp16global_g64": {
+      "quantized_linears": 112,
+      "group_size": 64,
+      "file_size_mb": 341.8,
+      "pvs_mean_iou": 0.99337,
+      "pvs_min_iou": 0.98364,
+      "roi_mean_iou": 0.95369,
+      "roi_min_iou": 0.86607,
+      "pcs_mean_iou": 0.98782,
+      "pcs_min_iou": 0.95832,
+      "cases": {
+        "truck_1800": {
+          "pvs": {
+            "truck_1pt": {
+              "iou_vs_fp16": 0.99648,
+              "score": 0.9878,
+              "gold_score": 0.9873,
+              "roi_iou_vs_fp16": 0.99804
+            },
+            "truck_3pt": {
+              "iou_vs_fp16": 0.99641,
+              "score": 0.981,
+              "gold_score": 0.98
+            },
+            "truck_box": {
+              "iou_vs_fp16": 0.99715,
+              "score": 0.9868,
+              "gold_score": 0.9854
+            }
+          },
+          "pcs": {
+            "truck": {
+              "union_iou_vs_fp16": 0.99837,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.8677,
+              "gold_top_score": 0.8691
+            },
+            "tire": {
+              "union_iou_vs_fp16": 0.98839,
+              "num_det": 4,
+              "gold_num_det": 4,
+              "top_score": 0.9385,
+              "gold_top_score": 0.9365
+            },
+            "person": {
+              "union_iou_vs_fp16": 1.0,
+              "num_det": 0,
+              "gold_num_det": 0,
+              "top_score": 0.0,
+              "gold_top_score": 0.0
+            }
+          }
+        },
+        "cat_2k": {
+          "pvs": {
+            "cat_1pt": {
+              "iou_vs_fp16": 0.99481,
+              "score": 0.9795,
+              "gold_score": 0.9795,
+              "roi_iou_vs_fp16": 0.99697
+            },
+            "cat_3pt": {
+              "iou_vs_fp16": 0.99582,
+              "score": 0.9526,
+              "gold_score": 0.9502
+            },
+            "cat_box": {
+              "iou_vs_fp16": 0.99407,
+              "score": 0.9834,
+              "gold_score": 0.9839
+            }
+          },
+          "pcs": {
+            "cat": {
+              "union_iou_vs_fp16": 0.99728,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.9551,
+              "gold_top_score": 0.9463
+            },
+            "eye": {
+              "union_iou_vs_fp16": 0.99136,
+              "num_det": 2,
+              "gold_num_det": 2,
+              "top_score": 0.939,
+              "gold_top_score": 0.938
+            },
+            "nose": {
+              "union_iou_vs_fp16": 0.97589,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.8027,
+              "gold_top_score": 0.8228
+            }
+          }
+        },
+        "landscape_4k": {
+          "pvs": {
+            "mountain_1pt": {
+              "iou_vs_fp16": 0.98364,
+              "score": 0.9307,
+              "gold_score": 0.9341,
+              "roi_iou_vs_fp16": 0.86607
+            },
+            "mountain_3pt": {
+              "iou_vs_fp16": 0.99079,
+              "score": 0.9424,
+              "gold_score": 0.9478
+            },
+            "mountain_box": {
+              "iou_vs_fp16": 0.99113,
+              "score": 0.9678,
+              "gold_score": 0.9707
+            }
+          },
+          "pcs": {
+            "mountain": {
+              "union_iou_vs_fp16": 0.99208,
+              "num_det": 7,
+              "gold_num_det": 6,
+              "top_score": 0.5869,
+              "gold_top_score": 0.6196
+            },
+            "lake": {
+              "union_iou_vs_fp16": 0.98868,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.3723,
+              "gold_top_score": 0.3782
+            },
+            "tree": {
+              "union_iou_vs_fp16": 0.95832,
+              "num_det": 41,
+              "gold_num_det": 39,
+              "top_score": 0.5557,
+              "gold_top_score": 0.4778
+            }
+          }
+        }
+      }
+    },
+    "hybrid_w4a4_fp16global_g128": {
+      "quantized_linears": 112,
+      "group_size": 128,
+      "file_size_mb": 336.0,
+      "pvs_mean_iou": 0.99373,
+      "pvs_min_iou": 0.98627,
+      "roi_mean_iou": 0.9575,
+      "roi_min_iou": 0.87772,
+      "pcs_mean_iou": 0.98469,
+      "pcs_min_iou": 0.95473,
+      "cases": {
+        "truck_1800": {
+          "pvs": {
+            "truck_1pt": {
+              "iou_vs_fp16": 0.99587,
+              "score": 0.9868,
+              "gold_score": 0.9873,
+              "roi_iou_vs_fp16": 0.99751
+            },
+            "truck_3pt": {
+              "iou_vs_fp16": 0.99577,
+              "score": 0.9805,
+              "gold_score": 0.98
+            },
+            "truck_box": {
+              "iou_vs_fp16": 0.99697,
+              "score": 0.9858,
+              "gold_score": 0.9854
+            }
+          },
+          "pcs": {
+            "truck": {
+              "union_iou_vs_fp16": 0.99771,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.8472,
+              "gold_top_score": 0.8691
+            },
+            "tire": {
+              "union_iou_vs_fp16": 0.98604,
+              "num_det": 4,
+              "gold_num_det": 4,
+              "top_score": 0.939,
+              "gold_top_score": 0.9365
+            },
+            "person": {
+              "union_iou_vs_fp16": 1.0,
+              "num_det": 0,
+              "gold_num_det": 0,
+              "top_score": 0.0,
+              "gold_top_score": 0.0
+            }
+          }
+        },
+        "cat_2k": {
+          "pvs": {
+            "cat_1pt": {
+              "iou_vs_fp16": 0.99522,
+              "score": 0.979,
+              "gold_score": 0.9795,
+              "roi_iou_vs_fp16": 0.99726
+            },
+            "cat_3pt": {
+              "iou_vs_fp16": 0.99618,
+              "score": 0.9468,
+              "gold_score": 0.9502
+            },
+            "cat_box": {
+              "iou_vs_fp16": 0.99525,
+              "score": 0.9829,
+              "gold_score": 0.9839
+            }
+          },
+          "pcs": {
+            "cat": {
+              "union_iou_vs_fp16": 0.99749,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.9512,
+              "gold_top_score": 0.9463
+            },
+            "eye": {
+              "union_iou_vs_fp16": 0.98749,
+              "num_det": 2,
+              "gold_num_det": 2,
+              "top_score": 0.938,
+              "gold_top_score": 0.938
+            },
+            "nose": {
+              "union_iou_vs_fp16": 0.95932,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.8159,
+              "gold_top_score": 0.8228
+            }
+          }
+        },
+        "landscape_4k": {
+          "pvs": {
+            "mountain_1pt": {
+              "iou_vs_fp16": 0.98627,
+              "score": 0.9375,
+              "gold_score": 0.9341,
+              "roi_iou_vs_fp16": 0.87772
+            },
+            "mountain_3pt": {
+              "iou_vs_fp16": 0.99026,
+              "score": 0.9453,
+              "gold_score": 0.9478
+            },
+            "mountain_box": {
+              "iou_vs_fp16": 0.99181,
+              "score": 0.9688,
+              "gold_score": 0.9707
+            }
+          },
+          "pcs": {
+            "mountain": {
+              "union_iou_vs_fp16": 0.99279,
+              "num_det": 7,
+              "gold_num_det": 6,
+              "top_score": 0.6528,
+              "gold_top_score": 0.6196
+            },
+            "lake": {
+              "union_iou_vs_fp16": 0.98666,
+              "num_det": 1,
+              "gold_num_det": 1,
+              "top_score": 0.3555,
+              "gold_top_score": 0.3782
+            },
+            "tree": {
+              "union_iou_vs_fp16": 0.95473,
+              "num_det": 41,
+              "gold_num_det": 39,
+              "top_score": 0.4497,
+              "gold_top_score": 0.4778
+            }
+          }
+        }
+      }
+    }
+  }
+}

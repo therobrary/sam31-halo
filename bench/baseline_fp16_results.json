@@ -1,0 +1,466 @@
+{
+  "device": "AMD Radeon 8060S Graphics",
+  "torch_version": "2.15.0+rocm10.2.0",
+  "env": {
+    "ROCBLAS_USE_HIPBLASLT": "1",
+    "HSA_USE_SVM": "0",
+    "MIOPEN_DEBUG_CONV_WINOGRAD": "0"
+  },
+  "sdpa_probe": {
+    "float16": {
+      "window_576": {
+        "flash": {
+          "supported": true,
+          "median_ms": 0.225,
+          "min_ms": 0.13,
+          "mean_ms": 0.225
+        },
+        "efficient": {
+          "supported": true,
+          "median_ms": 0.134,
+          "min_ms": 0.12,
+          "mean_ms": 0.132
+        },
+        "math": {
+          "supported": true,
+          "median_ms": 0.995,
+          "min_ms": 0.985,
+          "mean_ms": 1.007
+        }
+      },
+      "global_5184": {
+        "flash": {
+          "supported": true,
+          "median_ms": 9.285,
+          "min_ms": 9.243,
+          "mean_ms": 9.28
+        },
+        "efficient": {
+          "supported": true,
+          "median_ms": 9.43,
+          "min_ms": 9.362,
+          "mean_ms": 9.426
+        },
+        "math": {
+          "supported": true,
+          "median_ms": 74.194,
+          "min_ms": 73.884,
+          "mean_ms": 74.168
+        }
+      }
+    }
+  },
+  "benchmarks": {
+    "float16": {
+      "vit_trunk_1008_ms": {
+        "median_ms": 336.157,
+        "min_ms": 335.346,
+        "mean_ms": 336.799
+      },
+      "vision_backbone_plus_fpn_1008_ms": {
+        "median_ms": 369.965,
+        "min_ms": 367.207,
+        "mean_ms": 369.777
+      },
+      "pvs_decode_1pt_ms": {
+        "median_ms": 5.867,
+        "min_ms": 5.659,
+        "mean_ms": 5.907
+      },
+      "pvs_decode_3pt_ms": {
+        "median_ms": 4.273,
+        "min_ms": 4.192,
+        "mean_ms": 4.295
+      },
+      "pvs_decode_box_ms": {
+        "median_ms": 4.209,
+        "min_ms": 4.165,
+        "mean_ms": 4.225
+      },
+      "pcs_clip_text_ms": {
+        "median_ms": 8.559,
+        "min_ms": 8.516,
+        "mean_ms": 8.568
+      },
+      "pcs_detr_plus_seg_cached_text_ms": {
+        "median_ms": 50.356,
+        "min_ms": 49.801,
+        "mean_ms": 50.363
+      },
+      "vit_trunk_pure_cast_1008_ms": {
+        "median_ms": 310.256,
+        "min_ms": 308.97,
+        "mean_ms": 310.466
+      }
+    },
+    "bfloat16": {
+      "vit_trunk_1008_ms": {
+        "median_ms": 311.086,
+        "min_ms": 309.925,
+        "mean_ms": 311.428
+      },
+      "vision_backbone_plus_fpn_1008_ms": {
+        "median_ms": 340.931,
+        "min_ms": 340.03,
+        "mean_ms": 341.332
+      },
+      "pvs_decode_1pt_ms": {
+        "median_ms": 6.295,
+        "min_ms": 6.092,
+        "mean_ms": 6.311
+      },
+      "pvs_decode_3pt_ms": {
+        "median_ms": 4.534,
+        "min_ms": 4.444,
+        "mean_ms": 4.54
+      },
+      "pvs_decode_box_ms": {
+        "median_ms": 4.654,
+        "min_ms": 4.632,
+        "mean_ms": 4.661
+      },
+      "pcs_clip_text_ms": {
+        "median_ms": 9.934,
+        "min_ms": 9.922,
+        "mean_ms": 9.943
+      },
+      "pcs_detr_plus_seg_cached_text_ms": {
+        "median_ms": 53.155,
+        "min_ms": 52.84,
+        "mean_ms": 53.179
+      },
+      "vit_trunk_pure_cast_1008_ms": {
+        "median_ms": 303.783,
+        "min_ms": 301.409,
+        "mean_ms": 303.703
+      }
+    }
+  },
+  "cases": {
+    "truck_1800": {
+      "orig_size": [
+        1800,
+        1200
+      ],
+      "pvs": {
+        "truck_1pt": {
+          "scores": [
+            0.2463,
+            0.9824,
+            0.9834
+          ],
+          "best_score": 0.9834,
+          "fg_frac": 0.2964,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              0,
+              166,
+              1800,
+              963
+            ],
+            "crop_size": [
+              1800,
+              797
+            ],
+            "roi_total_ms": 794.779,
+            "refined_score": 0.9868,
+            "iou_refined_vs_coarse_in_crop": 0.99056,
+            "refined_area_frac_in_crop": 0.4485
+          }
+        },
+        "truck_3pt_pos_neg": {
+          "scores": [
+            0.9805
+          ],
+          "best_score": 0.9805,
+          "fg_frac": 0.2983,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              0,
+              0,
+              1800,
+              1013
+            ],
+            "crop_size": [
+              1800,
+              1013
+            ],
+            "roi_total_ms": 428.345,
+            "refined_score": 0.9141,
+            "iou_refined_vs_coarse_in_crop": 0.80059,
+            "refined_area_frac_in_crop": 0.2831
+          }
+        },
+        "truck_box": {
+          "scores": [
+            0.3474
+          ],
+          "best_score": 0.3474,
+          "fg_frac": 0.0193,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              30,
+              324,
+              1800,
+              949
+            ],
+            "crop_size": [
+              1770,
+              625
+            ],
+            "roi_total_ms": 427.312,
+            "refined_score": 0.7314,
+            "iou_refined_vs_coarse_in_crop": 0.68364,
+            "refined_area_frac_in_crop": 0.0319
+          }
+        }
+      },
+      "pcs": {
+        "truck": {
+          "num_det": 1,
+          "top_scores": [
+            0.8696
+          ],
+          "union_fg_frac": 0.2946
+        },
+        "tire": {
+          "num_det": 4,
+          "top_scores": [
+            0.937,
+            0.9351,
+            0.8647,
+            0.8862
+          ],
+          "union_fg_frac": 0.0425
+        },
+        "person": {
+          "num_det": 0,
+          "top_scores": [],
+          "union_fg_frac": 0.0
+        }
+      }
+    },
+    "cat_2k": {
+      "orig_size": [
+        2560,
+        1707
+      ],
+      "pvs": {
+        "cat_1pt": {
+          "scores": [
+            0.0065,
+            0.9658,
+            0.2664
+          ],
+          "best_score": 0.9658,
+          "fg_frac": 0.3397,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              111,
+              0,
+              2469,
+              1707
+            ],
+            "crop_size": [
+              2358,
+              1707
+            ],
+            "roi_total_ms": 433.731,
+            "refined_score": 0.9839,
+            "iou_refined_vs_coarse_in_crop": 0.9912,
+            "refined_area_frac_in_crop": 0.3662
+          }
+        },
+        "cat_3pt": {
+          "scores": [
+            0.7173
+          ],
+          "best_score": 0.7173,
+          "fg_frac": 0.3361,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              113,
+              0,
+              2466,
+              1707
+            ],
+            "crop_size": [
+              2353,
+              1707
+            ],
+            "roi_total_ms": 433.072,
+            "refined_score": 0.9839,
+            "iou_refined_vs_coarse_in_crop": 0.99079,
+            "refined_area_frac_in_crop": 0.3669
+          }
+        },
+        "cat_box": {
+          "scores": [
+            0.937
+          ],
+          "best_score": 0.937,
+          "fg_frac": 0.3272,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              121,
+              0,
+              2463,
+              1707
+            ],
+            "crop_size": [
+              2342,
+              1707
+            ],
+            "roi_total_ms": 433.053,
+            "refined_score": 0.9761,
+            "iou_refined_vs_coarse_in_crop": 0.98751,
+            "refined_area_frac_in_crop": 0.3608
+          }
+        }
+      },
+      "pcs": {
+        "cat": {
+          "num_det": 1,
+          "top_scores": [
+            0.9463
+          ],
+          "union_fg_frac": 0.3342
+        },
+        "eye": {
+          "num_det": 2,
+          "top_scores": [
+            0.938,
+            0.9375
+          ],
+          "union_fg_frac": 0.0033
+        },
+        "nose": {
+          "num_det": 1,
+          "top_scores": [
+            0.8228
+          ],
+          "union_fg_frac": 0.001
+        }
+      }
+    },
+    "landscape_4k": {
+      "orig_size": [
+        3840,
+        2563
+      ],
+      "pvs": {
+        "lake_1pt": {
+          "scores": [
+            0.5127,
+            0.0077,
+            0.4832
+          ],
+          "best_score": 0.5127,
+          "fg_frac": 0.0,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              1883,
+              1978,
+              1922,
+              1995
+            ],
+            "crop_size": [
+              39,
+              17
+            ],
+            "roi_total_ms": 428.449,
+            "refined_score": 0.8311,
+            "iou_refined_vs_coarse_in_crop": 0.8984,
+            "refined_area_frac_in_crop": 0.2534
+          }
+        },
+        "mountain_3pt": {
+          "scores": [
+            0.5156
+          ],
+          "best_score": 0.5156,
+          "fg_frac": 0.1109,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              0,
+              0,
+              3840,
+              1657
+            ],
+            "crop_size": [
+              3840,
+              1657
+            ],
+            "roi_total_ms": 439.987,
+            "refined_score": 0.7075,
+            "iou_refined_vs_coarse_in_crop": 0.85216,
+            "refined_area_frac_in_crop": 0.1924
+          }
+        },
+        "tree_box": {
+          "scores": [
+            0.4495
+          ],
+          "best_score": 0.4495,
+          "fg_frac": 0.0557,
+          "roi_refine": {
+            "skipped": false,
+            "crop_box_xyxy": [
+              0,
+              1007,
+              1684,
+              2563
+            ],
+            "crop_size": [
+              1684,
+              1556
+            ],
+            "roi_total_ms": 433.037,
+            "refined_score": 0.1323,
+            "iou_refined_vs_coarse_in_crop": 0.55997,
+            "refined_area_frac_in_crop": 0.3079
+          }
+        }
+      },
+      "pcs": {
+        "mountain": {
+          "num_det": 6,
+          "top_scores": [
+            0.6191,
+            0.4988,
+            0.7163,
+            0.8901,
+            0.7886
+          ],
+          "union_fg_frac": 0.1293
+        },
+        "lake": {
+          "num_det": 1,
+          "top_scores": [
+            0.3782
+          ],
+          "union_fg_frac": 0.1634
+        },
+        "tree": {
+          "num_det": 41,
+          "top_scores": [
+            0.4773,
+            0.5742,
+            0.5181,
+            0.6016,
+            0.3918
+          ],
+          "union_fg_frac": 0.173
+        }
+      }
+    }
+  }
+}
