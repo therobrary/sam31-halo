@@ -38,7 +38,26 @@ Quality vs FP16 PyTorch, mask IoU through the full HTTP stack:
 | ROI refine | 0.99078 | 0.97907 |
 | Text (PCS) | 0.98568 | 0.94953 |
 
-Details: [bench/phase2_report.md](bench/phase2_report.md), [bench/phase3_report.md](bench/phase3_report.md).
+### Comparison vs. Standard ROCm PyTorch
+
+Benchmarked on the same Strix Halo machine (`library`, Radeon 8060S `gfx1151`, ROCm `10.2.0`) against the standard **PyTorch `2.15.0` eager baseline** (`facebookresearch/sam3`, Flash/Efficient SDPA, `ROCBLAS_USE_HIPBLASLT=1`, `HSA_USE_SVM=0`, `MIOPEN_DEBUG_CONV_WINOGRAD=0`):
+
+| Metric | ROCm PyTorch (`facebook/sam3.1`) | `sam31-halo` | Delta |
+|---|---:|---:|---|
+| ViT-H/14 trunk (`1008×1008`) | `336.16 ms` FP16 autocast / `310.26 ms` FP16 pure cast / `303.78 ms` BF16 | **`208.18 ms`** median | **1.46× – 1.61× faster** |
+| ViT + Dual FPN necks | `369.97 ms` FP16 / `340.93 ms` BF16 | **`253.51 ms`** (`w4a4_convrot`) / **`248.79 ms`** (`hybrid`) | **1.34× – 1.49× faster** |
+| PVS click decode, 1-pt multimask (kernel) | `5.87 ms` FP16 / `6.30 ms` BF16 | **`2.17 ms`** | **2.7× – 2.9× faster** |
+| PVS click decode, 3-pt (kernel) | `4.27 ms` FP16 / `4.53 ms` BF16 | **`2.23 ms`** | **1.9× – 2.0× faster** |
+| 2K/4K two-stage ROI refine (E2E) | `427 – 434 ms` (in-process) | **`287.33 ms`** mean (HTTP) | **~1.5× faster** |
+| PCS CLIP text encode (uncached) | **`8.56 ms`** FP16 / `9.93 ms` BF16 | `13.73 ms` (`0 ms` cached) | PyTorch 1.6× faster cold |
+| PCS DETR + seg head (cached text) | **`50.36 ms`** FP16 / `53.16 ms` BF16 | `64.43 ms` (`5` masks) | Combined encode+PCS faster in `sam31-halo` |
+| Docker image size | `26.7 GB` (`rocm/pytorch`) | **`1.01 GB`** | **~26× smaller** |
+| Runtime weights | `3.50 GB` (`sam3.1_multiplex.pt`) | **`272 MB`** (PVS) / **`1.01 GB`** (PVS+PCS) | **3.5× – 12.9× smaller** |
+| `gfx1151` MIOpen stability | Crashes unless `MIOPEN_DEBUG_CONV_WINOGRAD=0` | No MIOpen used | Zero workaround |
+
+*Baseline scope note: compares against eager in-process ROCm PyTorch (not `torch.compile`, ONNX Runtime/MIGraphX, or a Python HTTP server wrapper); `sam31-halo` ROI latency includes full HTTP round-trip and RLE encoding.*
+
+Details: [bench/phase1_report.md](bench/phase1_report.md), [bench/phase2_report.md](bench/phase2_report.md), [bench/phase3_report.md](bench/phase3_report.md).
 
 ## Model weights
 
