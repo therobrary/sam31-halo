@@ -1,14 +1,125 @@
 # sam31-halo
 
-Fast, standalone **Rust + custom `gfx1151` HIP** inference engine for Meta **SAM 3.1** on AMD Strix Halo (Radeon 8060S), built for high-resolution (2K/4K) clickable segmentation (PVS) and open-vocabulary text prompting (PCS).
+Fast, standalone **Rust + custom `gfx1151` HIP** inference service for Meta **SAM 3.1** on AMD Strix Halo
+(Ryzen AI MAX+ 395 / Radeon 8060S), built for high-resolution (2K/4K) clickable segmentation (PVS) and
+open-vocabulary text prompting (PCS). No Python or PyTorch at runtime.
 
-## Architecture Overview
+## Architecture
 
-- **Engine (`src/`, `kernels/`):** Thin Rust (`axum`) REST + WebSocket service backed by a minimal static HIP kernel library (`gfx1151` wave32 `v_wmma_i32_16x16x16_iu4` ConvRot W4A4 GEMMs, fused LayerNorm/GELU/Hadamard/INT4 quantization, fused 2D-RoPE FlashAttention, and `hipBLASLt` for FP16 heads).
-- **High-Res 2K/4K Coarse-to-Fine Pipeline:** Encodes global image pyramid once, serves sub-5 ms interactive click previews against cached features, and refines via native-resolution 2K/4K ROI crops + GPU edge snapping.
-- **Quantization (`quantize/`):** Offline ConvRot (group-wise Regular Hadamard Transform) W4A4 / hybrid exporter producing modular hardware-neutral `.safetensors` checkpoints.
-- **Benchmarks (`bench/`):** Reference FP16/BF16 baselines and Mask IoU parity evaluations.
+```
+image ──► ViT encoder (W4A4 ConvRot, WMMA iu4 GEMMs, fused RoPE flash-attn) ──► FPN features (cached per session)
+                                                                              ├─► PVS head (FP16 HIP): clicks / boxes ─► mask ─► optional 4K guided filter / ROI refine
+                                                                              └─► PCS head (FP16 HIP): CLIP text ─► detections + masks
+Rust axum server: REST + WebSocket, LRU session cache, cached text embeddings, RLE / PNG masks
+```
+
+- `kernels/` — HIP kernels and C ABI (`halo_sam.h`) built into `libhalo_sam.a`.
+- `server/` — Rust `axum` service (FFI, CLIP BPE tokenizer, sessions, RLE/PNG encoding).
+- `quantize/` — offline ConvRot W4A4 / hybrid exporter producing modular `.safetensors`.
+- `bench/` — FP16 baselines, parity and E2E benchmarks, phase reports.
+
+## Performance (Strix Halo, `w4a4_convrot` g64)
+
+| Metric | Result |
+|---|---|
+| ViT trunk only (median) | 208.178 ms |
+| Session create (upload + encode), multipart RTT | 232.809 ms |
+| Click → mask, no filter (mean, full-res) | 10.86 ms |
+| Click → mask, 4K guided filter (mean) | 22.816 ms |
+| WebSocket click RTT (2K) | 8.771 ms |
+| ROI refine (opt-in) | 287.328 ms |
+| Text detect, cached prompt (mean) | 104.513 ms |
+
+Quality vs FP16 PyTorch, mask IoU through the full HTTP stack:
+
+| Task | Mean | Min |
+|---|---|---|
+| Clicks (PVS) | 0.98821 | 0.97752 |
+| ROI refine | 0.99078 | 0.97907 |
+| Text (PCS) | 0.98568 | 0.94953 |
+
+Details: [bench/phase2_report.md](bench/phase2_report.md), [bench/phase3_report.md](bench/phase3_report.md).
+
+## Model weights
+
+The service expects these files in the model directory (default `/models`):
+
+```
+sam3.1_vision_w4a4_convrot.safetensors      # or sam3.1_vision_hybrid_w4a4_fp16global.safetensors
+sam3.1_pvs_fp16.safetensors
+sam3.1_pcs_fp16.safetensors                 # only if PCS enabled
+merges.txt                                  # CLIP BPE merges, only if PCS enabled
+```
+
+The quantized weights will be published on Hugging Face (repository name TBD); until then they are generated with `quantize/`.
+
+## Running
+
+Requires an AMD `gfx1151` GPU, `/dev/kfd` + `/dev/dri`, and the `rocm102-min:gfx1151` base image.
+
+```bash
+docker build -t sam31-halo:gfx1151 .
+
+# compose (edit HALO_HOST_MODEL_DIR or use the default path)
+HALO_HOST_MODEL_DIR=/path/to/models docker compose up -d
+
+# or plain docker
+docker run -d --name sam31-halo --device=/dev/kfd --device=/dev/dri \
+  -p 8080:8080 -v /path/to/models:/models:ro sam31-halo:gfx1151
+```
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `HALO_MODEL_DIR` | `/models` | Weight directory |
+| `HALO_VISION_MODEL` | `sam3.1_vision_w4a4_convrot.safetensors` | Vision checkpoint file |
+| `HALO_PORT` | `8080` | Listen port |
+| `HALO_MAX_SESSIONS` | `4` | LRU session cache size |
+| `HALO_ENABLE_PCS` | `1` | Load text-prompt head |
+| `RUST_LOG` | `sam31_halo=info` | Log level |
+
+## API
+
+Coordinates are normalized `[0,1]` by default; send `"coordinate_mode": "pixel"` to use pixels.
+Masks are returned at full image resolution as COCO-style uncompressed RLE (`{"size":[h,w],"counts":[...]}`,
+starting with background) or PNG (`"mask_format": "png"`).
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Status and loaded model |
+| `POST` | `/v1/sessions[?mode=pvs\|pcs\|both]` | Upload image (multipart `image`, raw bytes, or JSON `image_base64`) and encode |
+| `DELETE` | `/v1/sessions/{id}` | Free session |
+| `POST` | `/v1/sessions/{id}/segment` | Click / box segmentation |
+| `POST` | `/v1/sessions/{id}/detect` | Text-prompt detection |
+| `POST` | `/v1/segment`, `/v1/detect` | One-shot (JSON with `image_base64` + params) |
+| `GET` | `/v1/ws` | WebSocket |
+
+```bash
+SID=$(curl -s -F image=@photo.jpg http://localhost:8080/v1/sessions | jq -r .session_id)
+
+curl -s http://localhost:8080/v1/sessions/$SID/segment -H 'Content-Type: application/json' -d '{
+  "points": [[0.52, 0.50], [0.10, 0.15]], "labels": [1, 0],
+  "guided_filter": true, "roi_refine": false, "mask_format": "rle"}'
+
+curl -s http://localhost:8080/v1/sessions/$SID/detect -H 'Content-Type: application/json' -d '{
+  "prompt": "cat", "threshold": 0.5, "max_dets": 100}'
+```
+
+Segment params: `points`, `labels` (1 = positive, 0 = negative; default all 1), `box_xyxy`, `multimask`
+(default true for a single click), `guided_filter` (default true), `roi_refine` (default false), `threshold`, `mask_format`.
+Detect params: `prompt`, `threshold` (default 0.5), `max_dets` (default 100), `guided_filter`, `mask_format`.
+
+WebSocket (`/v1/ws`): send a binary frame with the image bytes, then JSON commands. An optional `id` is echoed back.
+
+```json
+{"id": 1, "type": "load_image", "mode": "both"}
+{"id": 2, "type": "segment", "points": [[0.5, 0.5]], "labels": [1]}
+{"id": 3, "type": "detect", "prompt": "cat"}
+{"id": 4, "type": "close"}
+```
+
+Responses carry `"type": "session" | "segment" | "detect" | "closed" | "error"`. The session is freed when the socket closes.
 
 ## Licensing
 
-Original engine code, HIP kernels, quantization tooling, and benchmarks in this repository are licensed under the [Apache-2.0 License](LICENSE). Model weights derived from `facebook/sam3.1` are distributed separately on Hugging Face under Meta's SAM License.
+Original engine code, HIP kernels, quantization tooling, and benchmarks in this repository are licensed under the
+[Apache-2.0 License](LICENSE). Model weights derived from `facebook/sam3.1` are distributed separately under Meta's SAM License.

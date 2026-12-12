@@ -9,6 +9,17 @@ extern "C" {
 #endif
 
 typedef struct HaloSamVisionEngine HaloSamVisionEngine;
+typedef struct HaloSamPvsEngine HaloSamPvsEngine;
+typedef struct HaloPvsImageCache HaloPvsImageCache;
+typedef struct HaloSamPcsEngine HaloSamPcsEngine;
+
+// --- Device Memory & Stream Helpers ---
+void* halo_dev_malloc(size_t bytes);
+void halo_dev_free(void* ptr);
+void halo_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes, hipStream_t stream);
+void halo_memcpy_d2h(void* dst_host, const void* src_dev, size_t bytes, hipStream_t stream);
+void halo_memcpy_d2d(void* dst_dev, const void* src_dev, size_t bytes, hipStream_t stream);
+void halo_stream_sync(hipStream_t stream);
 
 // --- Kernel 1: Fused LayerNorm/GELU + WHT64 + INT4 Quantization ---
 void halo_fused_layernorm_wht64_q4(
@@ -142,6 +153,92 @@ int halo_vision_encode_rgb_u8(
     int crop_x0, int crop_y0, int crop_x1, int crop_y1,
     int need_pcs, int need_pvs,
     HaloVisionOutputs* out,
+    hipStream_t stream);
+
+// --- Generic Head Ops (head_ops.hip) ---
+void halo_mha_f16(
+    const __half* Q, const __half* K, const __half* V, __half* Out,
+    int Sq, int Sk, int H, int D, float scale, int causal,
+    const uint8_t* key_pad_mask, const float* attn_bias_f32, hipStream_t stream);
+
+void halo_conv2d_2x2_s2_f16(
+    const float* x_f32_opt, const __half* x_f16_opt,
+    const __half* w_oihw, const __half* b, __half* y_chw,
+    int C_in, int C_out, int H_in, int W_in, hipStream_t stream);
+
+void halo_groupnorm_relu_f16(
+    const __half* x_chw, const __half* gamma, const __half* beta, __half* y_chw,
+    int C, int HW, int num_groups, float eps, int apply_relu, hipStream_t stream);
+
+void halo_nearest_upsample2x_add_f16(
+    const __half* low_chw, const __half* skip_chw, __half* out_chw,
+    int C, int H_low, int W_low, hipStream_t stream);
+
+void halo_transpose_chw_to_hwc_f16(
+    const __half* src_chw, __half* dst_hwc, int C, int HW, hipStream_t stream);
+
+void halo_add_f16(const __half* a, const __half* b, __half* c, size_t n, hipStream_t stream);
+void halo_broadcast_add_chw_f16(
+    const __half* x_chw, const __half* vec_c, __half* y_chw, int C, int HW, hipStream_t stream);
+void halo_relu_f16(const __half* x, __half* y, size_t n, hipStream_t stream);
+void halo_sin_pos_enc_2d_f16(int H, int W, int C, __half* out_chw, hipStream_t stream);
+void halo_mask_dot_chw_f32(
+    const __half* q_emb, const __half* pix_chw, float* out_f32,
+    int Q, int C, int HW, hipStream_t stream);
+void halo_bilinear_resize_f32(
+    const float* src, int src_w, int src_h, float* dst, int dst_w, int dst_h, hipStream_t stream);
+void halo_threshold_f32_to_u8(
+    const float* src, uint8_t* dst, int n, float threshold, hipStream_t stream);
+
+// --- Native HIP PVS Clickable Segmentation Engine (pvs_engine.hip) ---
+HaloSamPvsEngine* halo_pvs_create(const char* pvs_safetensors_path, int verbose);
+void halo_pvs_destroy(HaloSamPvsEngine* eng);
+HaloPvsImageCache* halo_pvs_cache_create(void);
+void halo_pvs_cache_destroy(HaloPvsImageCache* cache);
+int halo_pvs_prepare_image(
+    HaloSamPvsEngine* eng, const HaloVisionOutputs* vis, HaloPvsImageCache* cache, hipStream_t stream);
+int halo_pvs_decode(
+    HaloSamPvsEngine* eng,
+    const HaloPvsImageCache* cache,
+    const float* points_xy_norm,
+    const int* point_labels,
+    int num_points,
+    const float* box_xyxy_norm,
+    const float* mask_in_288_host,
+    int multimask_output,
+    float* out_masks_288_host,
+    float* out_iou_scores_host,
+    int* out_num_masks,
+    hipStream_t stream);
+int halo_pvs_postprocess_mask(
+    const float* mask_288_host,
+    const uint8_t* rgb_dev,
+    int orig_w, int orig_h,
+    int use_guided_filter, int gf_radius, float gf_eps,
+    float threshold,
+    uint8_t* out_mask_u8_host,
+    hipStream_t stream);
+
+// --- Native HIP PCS Text-Prompt Engine (pcs_engine.hip) ---
+HaloSamPcsEngine* halo_pcs_create(const char* pcs_safetensors_path, int verbose);
+void halo_pcs_destroy(HaloSamPcsEngine* eng);
+int halo_pcs_encode_text(
+    HaloSamPcsEngine* eng,
+    const int32_t* token_ids_32,
+    __half* out_text_32x256_dev,
+    uint8_t* out_pad_mask_32_dev,
+    hipStream_t stream);
+int halo_pcs_decode(
+    HaloSamPcsEngine* eng,
+    const HaloVisionOutputs* vis,
+    const __half* text_32x256_dev,
+    const uint8_t* pad_mask_32_dev,
+    float score_threshold,
+    int max_dets,
+    float* out_boxes_xyxy_norm_host,
+    float* out_scores_host,
+    float* out_masks_288_host,
+    int* out_num_dets,
     hipStream_t stream);
 
 #ifdef __cplusplus

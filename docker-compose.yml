@@ -1,0 +1,20 @@
+services:
+  sam31-halo:
+    build: .
+    image: sam31-halo:gfx1151
+    container_name: sam31-halo
+    restart: unless-stopped
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    ports:
+      - "8080:8080"
+    volumes:
+      - ${HALO_HOST_MODEL_DIR:-/mnt/fastprimary/sam31-halo/quant_models}:/models:ro
+    environment:
+      HALO_MODEL_DIR: /models
+      HALO_VISION_MODEL: ${HALO_VISION_MODEL:-sam3.1_vision_w4a4_convrot.safetensors}
+      HALO_PORT: "8080"
+      HALO_MAX_SESSIONS: ${HALO_MAX_SESSIONS:-4}
+      HALO_ENABLE_PCS: ${HALO_ENABLE_PCS:-1}
+      RUST_LOG: ${RUST_LOG:-sam31_halo=info}

@@ -1,0 +1,227 @@
+{
+  "health": {
+    "status": "ok",
+    "vision_model": "sam3.1_vision_w4a4_convrot.safetensors",
+    "is_hybrid": false,
+    "group_size": 64,
+    "pcs_enabled": true,
+    "active_sessions": 0,
+    "max_sessions": 4
+  },
+  "parity": {
+    "pvs_mean_iou": 0.98821,
+    "pvs_min_iou": 0.97752,
+    "roi_mean_iou": 0.99078,
+    "roi_min_iou": 0.97907,
+    "pcs_mean_iou": 0.98568,
+    "pcs_min_iou": 0.94953,
+    "ws_vs_rest_iou": 1.0
+  },
+  "latency_summary_ms": {
+    "multipart_create_session_rtt": 232.809,
+    "raw_create_session_rtt": 231.124,
+    "pvs_segment_raw_mean": 10.86,
+    "pvs_segment_guided_filter_mean": 22.816,
+    "pvs_roi_refine_mean": 287.328,
+    "pcs_detect_cold_text_mean": 124.83,
+    "pcs_detect_warm_text_mean": 104.513,
+    "oneshot_segment_rtt": 299.523,
+    "oneshot_detect_rtt": 296.528,
+    "ws_load_image_2k_rtt": 285.739,
+    "ws_segment_2k_raw_rtt": 8.771,
+    "ws_segment_2k_gf_rtt": 24.179,
+    "ws_detect_2k_rtt": 66.692
+  },
+  "sessions": {
+    "truck_1800": {
+      "file": "truck.jpg",
+      "width": 1800,
+      "height": 1200,
+      "encode_server_ms": 244.453,
+      "encode_http_rtt_ms": 251.696,
+      "pvs": {
+        "truck_1pt": {
+          "iou_vs_fp16": 0.9934,
+          "server_raw_ms": 5.545,
+          "http_rtt_raw_ms": 6.424,
+          "server_gf_ms": 14.257,
+          "roi_iou_vs_fp16": 0.99747,
+          "roi_server_ms": 283.974,
+          "roi_box_px": [
+            0,
+            164,
+            1800,
+            964
+          ]
+        },
+        "truck_3pt": {
+          "iou_vs_fp16": 0.99345,
+          "server_raw_ms": 4.248,
+          "http_rtt_raw_ms": 4.811,
+          "server_gf_ms": 6.839
+        },
+        "truck_box": {
+          "iou_vs_fp16": 0.99435,
+          "server_raw_ms": 4.719,
+          "http_rtt_raw_ms": 5.136,
+          "server_gf_ms": 6.533
+        }
+      },
+      "pcs": {
+        "truck": {
+          "union_iou_vs_fp16": 0.99831,
+          "num_det": 1,
+          "gold_num_det": 1,
+          "cold_ms": 91.48,
+          "warm_ms": 81.21,
+          "warm_rtt_ms": 81.776
+        },
+        "tire": {
+          "union_iou_vs_fp16": 0.98719,
+          "num_det": 4,
+          "gold_num_det": 4,
+          "cold_ms": 99.598,
+          "warm_ms": 85.224,
+          "warm_rtt_ms": 85.553
+        },
+        "person": {
+          "union_iou_vs_fp16": 1.0,
+          "num_det": 0,
+          "gold_num_det": 0,
+          "cold_ms": 69.597,
+          "warm_ms": 56.605,
+          "warm_rtt_ms": 56.962
+        }
+      }
+    },
+    "cat_2k": {
+      "file": "cat_unsplash_2k.jpg",
+      "width": 2560,
+      "height": 1707,
+      "encode_server_ms": 287.182,
+      "encode_http_rtt_ms": 328.011,
+      "pvs": {
+        "cat_1pt": {
+          "iou_vs_fp16": 0.9936,
+          "server_raw_ms": 18.49,
+          "http_rtt_raw_ms": 20.09,
+          "server_gf_ms": 29.732,
+          "roi_iou_vs_fp16": 0.99581,
+          "roi_server_ms": 295.552,
+          "roi_box_px": [
+            106,
+            0,
+            2471,
+            1707
+          ]
+        },
+        "cat_3pt": {
+          "iou_vs_fp16": 0.98273,
+          "server_raw_ms": 4.924,
+          "http_rtt_raw_ms": 6.715,
+          "server_gf_ms": 11.383
+        },
+        "cat_box": {
+          "iou_vs_fp16": 0.99294,
+          "server_raw_ms": 6.872,
+          "http_rtt_raw_ms": 7.244,
+          "server_gf_ms": 11.83
+        }
+      },
+      "pcs": {
+        "cat": {
+          "union_iou_vs_fp16": 0.99761,
+          "num_det": 1,
+          "gold_num_det": 1,
+          "cold_ms": 96.867,
+          "warm_ms": 82.657,
+          "warm_rtt_ms": 82.993
+        },
+        "eye": {
+          "union_iou_vs_fp16": 0.98869,
+          "num_det": 2,
+          "gold_num_det": 2,
+          "cold_ms": 100.349,
+          "warm_ms": 85.967,
+          "warm_rtt_ms": 86.35
+        },
+        "nose": {
+          "union_iou_vs_fp16": 0.94953,
+          "num_det": 1,
+          "gold_num_det": 1,
+          "cold_ms": 97.315,
+          "warm_ms": 83.547,
+          "warm_rtt_ms": 83.951
+        }
+      }
+    },
+    "landscape_4k": {
+      "file": "landscape_4k.jpg",
+      "width": 3840,
+      "height": 2563,
+      "encode_server_ms": 272.221,
+      "encode_http_rtt_ms": 367.463,
+      "pvs": {
+        "mountain_1pt": {
+          "iou_vs_fp16": 0.97752,
+          "server_raw_ms": 36.57,
+          "http_rtt_raw_ms": 37.646,
+          "server_gf_ms": 72.68,
+          "roi_iou_vs_fp16": 0.97907,
+          "roi_server_ms": 282.457,
+          "roi_box_px": [
+            0,
+            291,
+            1888,
+            1550
+          ]
+        },
+        "mountain_3pt": {
+          "iou_vs_fp16": 0.98375,
+          "server_raw_ms": 7.019,
+          "http_rtt_raw_ms": 7.712,
+          "server_gf_ms": 25.992
+        },
+        "mountain_box": {
+          "iou_vs_fp16": 0.98213,
+          "server_raw_ms": 9.357,
+          "http_rtt_raw_ms": 9.705,
+          "server_gf_ms": 26.098
+        }
+      },
+      "pcs": {
+        "mountain": {
+          "union_iou_vs_fp16": 0.99088,
+          "num_det": 6,
+          "gold_num_det": 6,
+          "cold_ms": 132.37,
+          "warm_ms": 102.605,
+          "warm_rtt_ms": 103.51
+        },
+        "lake": {
+          "union_iou_vs_fp16": 0.98813,
+          "num_det": 1,
+          "gold_num_det": 1,
+          "cold_ms": 99.194,
+          "warm_ms": 86.868,
+          "warm_rtt_ms": 87.377
+        },
+        "tree": {
+          "union_iou_vs_fp16": 0.97079,
+          "num_det": 44,
+          "gold_num_det": 41,
+          "cold_ms": 336.7,
+          "warm_ms": 275.936,
+          "warm_rtt_ms": 277.06
+        }
+      }
+    }
+  },
+  "websocket": {
+    "session_encode_ms": 252.906,
+    "segment_server_ms": 7.683,
+    "segment_gf_server_ms": 23.47,
+    "detect_server_ms": 66.275,
+    "ws_vs_rest_iou": 1.0
+  }
+}

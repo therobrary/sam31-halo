@@ -1,145 +1,15 @@
 #include "halo_sam.h"
-
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "safetensors_io.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t err = (call);                                               \
-        if (err != hipSuccess) {                                               \
-            fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__,       \
-                    hipGetErrorString(err));                                   \
-            std::exit(1);                                                      \
-        }                                                                      \
-    } while (0)
+#define HIP_CHECK HALO_HIP_CHECK
 
 namespace {
-
-struct StTensorMeta {
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t off0 = 0;
-    uint64_t off1 = 0;
-};
-
-static const char* skip_ws(const char* p, const char* end) {
-    while (p < end && std::isspace(static_cast<unsigned char>(*p))) ++p;
-    return p;
-}
-
-static std::string parse_json_str(const char*& p, const char* end) {
-    p = skip_ws(p, end);
-    if (p >= end || *p != '"') {
-        fprintf(stderr, "safetensors JSON expected '\"'\n");
-        std::exit(1);
-    }
-    ++p;
-    std::string out;
-    while (p < end && *p != '"') {
-        if (*p == '\\' && p + 1 < end) {
-            ++p;
-        }
-        out.push_back(*p++);
-    }
-    if (p < end) ++p;
-    return out;
-}
-
-static uint64_t parse_json_u64(const char*& p, const char* end) {
-    p = skip_ws(p, end);
-    uint64_t v = 0;
-    while (p < end && std::isdigit(static_cast<unsigned char>(*p))) {
-        v = v * 10 + static_cast<uint64_t>(*p - '0');
-        ++p;
-    }
-    return v;
-}
-
-static std::unordered_map<std::string, StTensorMeta> parse_safetensors_header(
-    const char* json, size_t len) {
-    std::unordered_map<std::string, StTensorMeta> map;
-    const char* p = json;
-    const char* end = json + len;
-    p = skip_ws(p, end);
-    if (p >= end || *p != '{') {
-        fprintf(stderr, "safetensors header missing '{'\n");
-        std::exit(1);
-    }
-    ++p;
-    while (p < end) {
-        p = skip_ws(p, end);
-        if (p < end && *p == '}') break;
-        if (p < end && *p == ',') { ++p; continue; }
-        std::string key = parse_json_str(p, end);
-        p = skip_ws(p, end);
-        if (p < end && *p == ':') ++p;
-        p = skip_ws(p, end);
-        if (p >= end || *p != '{') {
-            fprintf(stderr, "safetensors expected object for %s\n", key.c_str());
-            std::exit(1);
-        }
-        ++p;
-        StTensorMeta meta;
-        int depth = 1;
-        // Handle __metadata__ arbitrary nested object safely
-        if (key == "__metadata__") {
-            while (p < end && depth > 0) {
-                if (*p == '"') {
-                    parse_json_str(p, end);
-                } else {
-                    if (*p == '{') ++depth;
-                    else if (*p == '}') --depth;
-                    ++p;
-                }
-            }
-            continue;
-        }
-        while (p < end) {
-            p = skip_ws(p, end);
-            if (p < end && *p == '}') { ++p; break; }
-            if (p < end && *p == ',') { ++p; continue; }
-            std::string f = parse_json_str(p, end);
-            p = skip_ws(p, end);
-            if (p < end && *p == ':') ++p;
-            p = skip_ws(p, end);
-            if (f == "dtype") {
-                meta.dtype = parse_json_str(p, end);
-            } else if (f == "shape") {
-                if (*p == '[') ++p;
-                while (p < end) {
-                    p = skip_ws(p, end);
-                    if (*p == ']') { ++p; break; }
-                    if (*p == ',') { ++p; continue; }
-                    meta.shape.push_back(static_cast<int64_t>(parse_json_u64(p, end)));
-                }
-            } else if (f == "data_offsets") {
-                if (*p == '[') ++p;
-                meta.off0 = parse_json_u64(p, end);
-                p = skip_ws(p, end);
-                if (p < end && *p == ',') ++p;
-                meta.off1 = parse_json_u64(p, end);
-                p = skip_ws(p, end);
-                if (p < end && *p == ']') ++p;
-            } else {
-                // Skip unknown field
-                while (p < end && *p != ',' && *p != '}') ++p;
-            }
-        }
-        map.emplace(std::move(key), std::move(meta));
-    }
-    return map;
-}
 
 struct LinearWeights {
     bool is_quant = false;
@@ -228,62 +98,47 @@ struct HaloSamVisionEngine {
 namespace {
 
 template <typename T>
-T* upload_tensor(
-    HaloSamVisionEngine* eng,
-    const std::unordered_map<std::string, StTensorMeta>& meta,
-    const uint8_t* data_base,
-    const std::string& name) {
-    auto it = meta.find(name);
-    if (it == meta.end()) {
-        fprintf(stderr, "Missing tensor in safetensors: %s\n", name.c_str());
-        std::exit(1);
-    }
-    size_t bytes = it->second.off1 - it->second.off0;
-    size_t count = bytes / sizeof(T);
-    T* d_ptr = eng->gpu_alloc<T>(count);
-    HIP_CHECK(hipMemcpy(d_ptr, data_base + it->second.off0, bytes, hipMemcpyHostToDevice));
-    return d_ptr;
+T* upload_tensor(HaloSamVisionEngine* eng, const HaloStFile& st, const std::string& name) {
+    return st.upload<T>(eng->owned_allocs, name);
 }
 
 void load_linear(
     HaloSamVisionEngine* eng,
-    const std::unordered_map<std::string, StTensorMeta>& meta,
-    const uint8_t* data_base,
+    const HaloStFile& st,
     const std::string& prefix,
     int N, int K,
     LinearWeights& lw) {
     lw.N = N;
     lw.K = K;
-    lw.bias = upload_tensor<__half>(eng, meta, data_base, prefix + ".bias");
-    if (meta.count(prefix + ".qweight")) {
+    lw.bias = upload_tensor<__half>(eng, st, prefix + ".bias");
+    if (st.meta.count(prefix + ".qweight")) {
         lw.is_quant = true;
         uint8_t* d_rm = nullptr;
         size_t qbytes = static_cast<size_t>(N) * (K / 2);
         HIP_CHECK(hipMalloc(&d_rm, qbytes));
-        HIP_CHECK(hipMemcpy(d_rm, data_base + meta.at(prefix + ".qweight").off0, qbytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_rm, st.data_base + st.meta.at(prefix + ".qweight").off0, qbytes, hipMemcpyHostToDevice));
         lw.qw_swiz = eng->gpu_alloc<uint8_t>(qbytes);
         halo_swizzle_w4_weights(d_rm, lw.qw_swiz, N, K, 0);
         HIP_CHECK(hipDeviceSynchronize());
         HIP_CHECK(hipFree(d_rm));
-        lw.sw = upload_tensor<__half>(eng, meta, data_base, prefix + ".scales");
+        lw.sw = upload_tensor<__half>(eng, st, prefix + ".scales");
     } else {
         lw.is_quant = false;
-        lw.w_fp16 = upload_tensor<__half>(eng, meta, data_base, prefix + ".weight");
+        lw.w_fp16 = upload_tensor<__half>(eng, st, prefix + ".weight");
     }
 }
 
 void load_dconv_prepacked(
     HaloSamVisionEngine* eng,
-    const std::unordered_map<std::string, StTensorMeta>& meta,
-    const uint8_t* data_base,
+    const HaloStFile& st,
     const std::string& prefix,
     int C_in, int C_out,
     __half*& w_re_out, __half*& b_out) {
-    b_out = upload_tensor<__half>(eng, meta, data_base, prefix + ".bias");
+    b_out = upload_tensor<__half>(eng, st, prefix + ".bias");
     size_t w_cnt = static_cast<size_t>(C_in) * C_out * 4;
     __half* d_raw = nullptr;
     HIP_CHECK(hipMalloc(&d_raw, w_cnt * sizeof(__half)));
-    HIP_CHECK(hipMemcpy(d_raw, data_base + meta.at(prefix + ".weight").off0, w_cnt * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_raw, st.data_base + st.meta.at(prefix + ".weight").off0, w_cnt * sizeof(__half), hipMemcpyHostToDevice));
     w_re_out = eng->gpu_alloc<__half>(w_cnt);
     halo_dconv_2x2_prepack_w_f16(d_raw, w_re_out, C_in, C_out, 0);
     HIP_CHECK(hipDeviceSynchronize());
@@ -292,27 +147,26 @@ void load_dconv_prepacked(
 
 void load_neck(
     HaloSamVisionEngine* eng,
-    const std::unordered_map<std::string, StTensorMeta>& meta,
-    const uint8_t* data_base,
+    const HaloStFile& st,
     const std::string& neck_prefix,
     NeckWeights& nw) {
-    load_dconv_prepacked(eng, meta, data_base, neck_prefix + ".0.dconv_2x2_0", 1024, 512, nw.dconv0_w_re, nw.dconv0_b);
-    load_dconv_prepacked(eng, meta, data_base, neck_prefix + ".0.dconv_2x2_1", 512, 256, nw.dconv1_w_re, nw.dconv1_b);
-    nw.l0_c1_w = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".0.conv_1x1.weight");
-    nw.l0_c1_b = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".0.conv_1x1.bias");
-    nw.l0_c3_w = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".0.conv_3x3.weight");
-    nw.l0_c3_b = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".0.conv_3x3.bias");
+    load_dconv_prepacked(eng, st, neck_prefix + ".0.dconv_2x2_0", 1024, 512, nw.dconv0_w_re, nw.dconv0_b);
+    load_dconv_prepacked(eng, st, neck_prefix + ".0.dconv_2x2_1", 512, 256, nw.dconv1_w_re, nw.dconv1_b);
+    nw.l0_c1_w = upload_tensor<__half>(eng, st, neck_prefix + ".0.conv_1x1.weight");
+    nw.l0_c1_b = upload_tensor<__half>(eng, st, neck_prefix + ".0.conv_1x1.bias");
+    nw.l0_c3_w = upload_tensor<__half>(eng, st, neck_prefix + ".0.conv_3x3.weight");
+    nw.l0_c3_b = upload_tensor<__half>(eng, st, neck_prefix + ".0.conv_3x3.bias");
 
-    load_dconv_prepacked(eng, meta, data_base, neck_prefix + ".1.dconv_2x2", 1024, 512, nw.l1_dconv_w_re, nw.l1_dconv_b);
-    nw.l1_c1_w = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".1.conv_1x1.weight");
-    nw.l1_c1_b = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".1.conv_1x1.bias");
-    nw.l1_c3_w = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".1.conv_3x3.weight");
-    nw.l1_c3_b = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".1.conv_3x3.bias");
+    load_dconv_prepacked(eng, st, neck_prefix + ".1.dconv_2x2", 1024, 512, nw.l1_dconv_w_re, nw.l1_dconv_b);
+    nw.l1_c1_w = upload_tensor<__half>(eng, st, neck_prefix + ".1.conv_1x1.weight");
+    nw.l1_c1_b = upload_tensor<__half>(eng, st, neck_prefix + ".1.conv_1x1.bias");
+    nw.l1_c3_w = upload_tensor<__half>(eng, st, neck_prefix + ".1.conv_3x3.weight");
+    nw.l1_c3_b = upload_tensor<__half>(eng, st, neck_prefix + ".1.conv_3x3.bias");
 
-    nw.l2_c1_w = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".2.conv_1x1.weight");
-    nw.l2_c1_b = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".2.conv_1x1.bias");
-    nw.l2_c3_w = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".2.conv_3x3.weight");
-    nw.l2_c3_b = upload_tensor<__half>(eng, meta, data_base, neck_prefix + ".2.conv_3x3.bias");
+    nw.l2_c1_w = upload_tensor<__half>(eng, st, neck_prefix + ".2.conv_1x1.weight");
+    nw.l2_c1_b = upload_tensor<__half>(eng, st, neck_prefix + ".2.conv_1x1.bias");
+    nw.l2_c3_w = upload_tensor<__half>(eng, st, neck_prefix + ".2.conv_3x3.weight");
+    nw.l2_c3_b = upload_tensor<__half>(eng, st, neck_prefix + ".2.conv_3x3.bias");
 }
 
 void run_neck(
@@ -352,69 +206,47 @@ extern "C" {
 HaloSamVisionEngine* halo_vision_create(const char* vision_safetensors_path, int verbose) {
     halo_fp16_gemm_init();
 
-    int fd = open(vision_safetensors_path, O_RDONLY);
-    if (fd < 0) {
-        perror("open vision safetensors");
-        return nullptr;
-    }
-    struct stat st{};
-    fstat(fd, &st);
-    size_t file_sz = static_cast<size_t>(st.st_size);
-    void* mapped = mmap(nullptr, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapped == MAP_FAILED) {
-        perror("mmap vision safetensors");
-        return nullptr;
-    }
+    HaloStFile st;
+    if (!st.open_file(vision_safetensors_path)) return nullptr;
 
-    const uint8_t* raw = static_cast<const uint8_t*>(mapped);
-    uint64_t hdr_len = 0;
-    std::memcpy(&hdr_len, raw, 8);
-    const char* hdr_json = reinterpret_cast<const char*>(raw + 8);
-    const uint8_t* data_base = raw + 8 + hdr_len;
-
-    auto meta = parse_safetensors_header(hdr_json, static_cast<size_t>(hdr_len));
     auto* eng = new HaloSamVisionEngine();
 
     // Check group size from block 0 qkv scales shape [3072, K/g]
-    auto& sc_meta = meta.at("vision_backbone.trunk.blocks.0.attn.qkv.scales");
+    auto& sc_meta = st.meta.at("vision_backbone.trunk.blocks.0.attn.qkv.scales");
     eng->group_size = static_cast<int>(1024 / sc_meta.shape[1]);
     if (eng->group_size != 64) {
-        fprintf(stderr, "Unsupported group_size=%d (Phase 2 engine expects g=64)\n", eng->group_size);
-        munmap(mapped, file_sz);
+        fprintf(stderr, "Unsupported group_size=%d (engine expects g=64)\n", eng->group_size);
         delete eng;
         return nullptr;
     }
 
-    eng->patch_w = upload_tensor<__half>(eng, meta, data_base, "vision_backbone.trunk.patch_embed.proj.weight");
-    eng->pos_embed = upload_tensor<__half>(eng, meta, data_base, "vision_backbone.trunk.pos_embed");
-    eng->ln_pre_w = upload_tensor<__half>(eng, meta, data_base, "vision_backbone.trunk.ln_pre.weight");
-    eng->ln_pre_b = upload_tensor<__half>(eng, meta, data_base, "vision_backbone.trunk.ln_pre.bias");
+    eng->patch_w = upload_tensor<__half>(eng, st, "vision_backbone.trunk.patch_embed.proj.weight");
+    eng->pos_embed = upload_tensor<__half>(eng, st, "vision_backbone.trunk.pos_embed");
+    eng->ln_pre_w = upload_tensor<__half>(eng, st, "vision_backbone.trunk.ln_pre.weight");
+    eng->ln_pre_b = upload_tensor<__half>(eng, st, "vision_backbone.trunk.ln_pre.bias");
 
     int quant_blocks = 0;
     for (int i = 0; i < 32; ++i) {
         BlockWeights& bw = eng->blocks[i];
         bw.is_global = (i == 7 || i == 15 || i == 23 || i == 31);
         std::string pfx = "vision_backbone.trunk.blocks." + std::to_string(i);
-        bw.norm1_w = upload_tensor<__half>(eng, meta, data_base, pfx + ".norm1.weight");
-        bw.norm1_b = upload_tensor<__half>(eng, meta, data_base, pfx + ".norm1.bias");
-        bw.norm2_w = upload_tensor<__half>(eng, meta, data_base, pfx + ".norm2.weight");
-        bw.norm2_b = upload_tensor<__half>(eng, meta, data_base, pfx + ".norm2.bias");
-        bw.freqs_cis = upload_tensor<float>(eng, meta, data_base, pfx + ".attn.freqs_cis");
+        bw.norm1_w = upload_tensor<__half>(eng, st, pfx + ".norm1.weight");
+        bw.norm1_b = upload_tensor<__half>(eng, st, pfx + ".norm1.bias");
+        bw.norm2_w = upload_tensor<__half>(eng, st, pfx + ".norm2.weight");
+        bw.norm2_b = upload_tensor<__half>(eng, st, pfx + ".norm2.bias");
+        bw.freqs_cis = upload_tensor<float>(eng, st, pfx + ".attn.freqs_cis");
 
-        load_linear(eng, meta, data_base, pfx + ".attn.qkv", 3072, 1024, bw.qkv);
-        load_linear(eng, meta, data_base, pfx + ".attn.proj", 1024, 1024, bw.proj);
-        load_linear(eng, meta, data_base, pfx + ".mlp.fc1", 4736, 1024, bw.fc1);
-        load_linear(eng, meta, data_base, pfx + ".mlp.fc2", 1024, 4736, bw.fc2);
+        load_linear(eng, st, pfx + ".attn.qkv", 3072, 1024, bw.qkv);
+        load_linear(eng, st, pfx + ".attn.proj", 1024, 1024, bw.proj);
+        load_linear(eng, st, pfx + ".mlp.fc1", 4736, 1024, bw.fc1);
+        load_linear(eng, st, pfx + ".mlp.fc2", 1024, 4736, bw.fc2);
         bw.is_quant = bw.qkv.is_quant;
         if (bw.is_quant) ++quant_blocks;
     }
     eng->is_hybrid = (quant_blocks < 32);
 
-    load_neck(eng, meta, data_base, "vision_backbone.convs", eng->pcs_neck);
-    load_neck(eng, meta, data_base, "vision_backbone.interactive_convs", eng->pvs_neck);
-
-    munmap(mapped, file_sz);
+    load_neck(eng, st, "vision_backbone.convs", eng->pcs_neck);
+    load_neck(eng, st, "vision_backbone.interactive_convs", eng->pvs_neck);
 
     // Pre-allocate static GPU workspace
     eng->img_chw   = eng->gpu_alloc<__half>(3ULL * 1008 * 1008);

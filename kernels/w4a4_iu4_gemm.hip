@@ -263,6 +263,7 @@ struct LtPlan {
     hipblasLtMatmulAlgo_t algo;
     hipblasLtMatmulDesc_t op_desc;
     hipblasLtMatrixLayout_t lay_a, lay_b, lay_c;
+    bool heuristic_ok = true;
 };
 
 struct LtState {
@@ -339,10 +340,12 @@ void halo_fp16_gemm_init(void) {
 void halo_fp16_gemm_shutdown(void) {
     std::lock_guard<std::mutex> lock(g_lt.mu);
     for (auto& kv : g_lt.cache) {
-        hipblasLtMatrixLayoutDestroy(kv.second.lay_c);
-        hipblasLtMatrixLayoutDestroy(kv.second.lay_b);
-        hipblasLtMatrixLayoutDestroy(kv.second.lay_a);
-        hipblasLtMatmulDescDestroy(kv.second.op_desc);
+        if (kv.second.heuristic_ok) {
+            hipblasLtMatrixLayoutDestroy(kv.second.lay_c);
+            hipblasLtMatrixLayoutDestroy(kv.second.lay_b);
+            hipblasLtMatrixLayoutDestroy(kv.second.lay_a);
+            hipblasLtMatmulDescDestroy(kv.second.op_desc);
+        }
     }
     g_lt.cache.clear();
     if (g_lt.workspace) {
@@ -355,10 +358,39 @@ void halo_fp16_gemm_shutdown(void) {
     }
 }
 
+__global__ void small_gemm_f16_bias_res_kernel(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B_T,
+    const __half* __restrict__ bias,
+    const __half* __restrict__ residual,
+    __half* __restrict__ C,
+    int M, int N, int K) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.y * blockDim.y + threadIdx.y;
+    if (m >= M || n >= N) return;
+    const __half* a_row = A + static_cast<size_t>(m) * K;
+    const __half* b_row = B_T + static_cast<size_t>(n) * K;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        acc += __half2float(a_row[k]) * __half2float(b_row[k]);
+    }
+    if (bias != nullptr) acc += __half2float(bias[n]);
+    if (residual != nullptr) acc += __half2float(residual[static_cast<size_t>(m) * N + n]);
+    C[static_cast<size_t>(m) * N + n] = __float2half(acc);
+}
+
 void halo_fp16_gemm_bias_res(
     const __half* A, const __half* B_T,
     const __half* bias, const __half* residual,
     __half* C, int M, int N, int K, hipStream_t stream) {
+    if (M < 16 || N < 16 || K < 16 || (N & 7) != 0 || (K & 7) != 0) {
+        dim3 blk = (N <= 8) ? dim3(8, 32) : dim3(16, 16);
+        dim3 grd((N + blk.x - 1) / blk.x, (M + blk.y - 1) / blk.y);
+        hipLaunchKernelGGL(small_gemm_f16_bias_res_kernel, grd, blk, 0, stream,
+                           A, B_T, bias, residual, C, M, N, K);
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(g_lt.mu);
     ensure_lt_init();
 
@@ -392,14 +424,26 @@ void halo_fp16_gemm_bias_res(
             g_lt.handle, plan.op_desc, plan.lay_a, plan.lay_b, plan.lay_c, plan.lay_c, pref, 1, &heur, &returned);
         hipblasLtMatmulPreferenceDestroy(pref);
         if (returned <= 0) {
-            fprintf(stderr, "hipblasLtMatmulAlgoGetHeuristic failed for M=%d N=%d K=%d\n", M, N, K);
-            std::exit(1);
+            hipblasLtMatrixLayoutDestroy(plan.lay_c);
+            hipblasLtMatrixLayoutDestroy(plan.lay_b);
+            hipblasLtMatrixLayoutDestroy(plan.lay_a);
+            hipblasLtMatmulDescDestroy(plan.op_desc);
+            plan.heuristic_ok = false;
+        } else {
+            plan.heuristic_ok = true;
+            plan.algo = heur.algo;
         }
-        plan.algo = heur.algo;
         it = g_lt.cache.emplace(key, plan).first;
     }
 
     LtPlan& plan = it->second;
+    if (!plan.heuristic_ok) {
+        dim3 blk = (N <= 8) ? dim3(8, 32) : dim3(16, 16);
+        dim3 grd((N + blk.x - 1) / blk.x, (M + blk.y - 1) / blk.y);
+        hipLaunchKernelGGL(small_gemm_f16_bias_res_kernel, grd, blk, 0, stream,
+                           A, B_T, bias, residual, C, M, N, K);
+        return;
+    }
     if (bias != nullptr) {
         hipblasLtMatmulDescSetAttribute(plan.op_desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
     }

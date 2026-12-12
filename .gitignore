@@ -25,6 +25,7 @@ kernels/test_wmma_isa
 kernels/test_kernels
 kernels/test_step*
 kernels/bench_vit_e2e
+kernels/test_pvs_pcs
 
 # Benchmark & scratch outputs
 bench_outputs/
