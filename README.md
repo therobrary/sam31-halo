@@ -51,7 +51,13 @@ sam3.1_pcs_fp16.safetensors                 # only if PCS enabled
 merges.txt                                  # CLIP BPE merges, only if PCS enabled
 ```
 
-The quantized weights will be published on Hugging Face (repository name TBD); until then they are generated with `quantize/`.
+The quantized weights are hosted on Hugging Face at [`robrary/sam3.1-w4a4-hybrid-halo`](https://huggingface.co/robrary/sam3.1-w4a4-hybrid-halo):
+
+```bash
+hf download robrary/sam3.1-w4a4-hybrid-halo --local-dir ./models
+```
+
+You can also regenerate them locally from Meta's checkpoint with `quantize/`.
 
 ## Running
 
