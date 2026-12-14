@@ -57,19 +57,13 @@ static PackedMhaWeights load_packed_mha(
     return m;
 }
 
-__global__ void clip_embed_lookup_kernel(
-    const __half* __restrict__ tok_table,
+__global__ void clip_add_pos_embed_kernel(
+    __half* __restrict__ clip_x,
     const __half* __restrict__ pos_embed,
-    const int32_t* __restrict__ token_ids,
-    __half* __restrict__ out,
-    int seq_len, int dim) {
+    int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= seq_len * dim) return;
-    int t = idx / dim;
-    int d = idx % dim;
-    int tid = token_ids[t];
-    float v = __half2float(tok_table[static_cast<size_t>(tid) * dim + d]) + __half2float(pos_embed[idx]);
-    out[idx] = __float2half(v);
+    if (idx >= n) return;
+    clip_x[idx] = __float2half(__half2float(clip_x[idx]) + __half2float(pos_embed[idx]));
 }
 
 __global__ void split_qkv_packed_kernel(
@@ -199,10 +193,13 @@ __global__ void update_ref_boxes_kernel(
 }  // namespace
 
 struct HaloSamPcsEngine {
+    HaloStFile st_pcs;
+    const __half* tok_embed_mmap = nullptr;  // [49408, 1024] FP16 demand-paged via mmap
+    int clip_vocab = 0;
     std::vector<void*> owned;
 
     // CLIP VETextEncoder (24 layers, d=1024)
-    __half *tok_embed = nullptr, *pos_embed = nullptr;
+    __half *pos_embed = nullptr;
     __half *ln_final_w = nullptr, *ln_final_b = nullptr;
     __half *resizer_w = nullptr, *resizer_b = nullptr;
     ClipBlockWeights clip_blocks[24];
@@ -314,8 +311,8 @@ static void run_packed_mha(
 }
 
 static void run_clip_layers(HaloSamPcsEngine* eng, __half* out_dev, hipStream_t stream) {
-    hipLaunchKernelGGL(clip_embed_lookup_kernel, dim3((32 * 1024 + 255) / 256), dim3(256), 0, stream,
-                       eng->tok_embed, eng->pos_embed, eng->tok_ids_dev, eng->clip_x, 32, 1024);
+    hipLaunchKernelGGL(clip_add_pos_embed_kernel, dim3((32 * 1024 + 255) / 256), dim3(256), 0, stream,
+                       eng->clip_x, eng->pos_embed, 32 * 1024);
 
     for (int i = 0; i < 24; ++i) {
         const ClipBlockWeights& b = eng->clip_blocks[i];
@@ -343,10 +340,9 @@ extern "C" {
 
 HaloSamPcsEngine* halo_pcs_create(const char* pcs_safetensors_path, int verbose) {
     halo_fp16_gemm_init();
-    HaloStFile st;
-    if (!st.open_file(pcs_safetensors_path)) return nullptr;
-
     auto* eng = new HaloSamPcsEngine();
+    if (!eng->st_pcs.open_file(pcs_safetensors_path)) { delete eng; return nullptr; }
+    HaloStFile& st = eng->st_pcs;
     auto alloc_gpu = [&](size_t bytes) -> void* {
         void* p = nullptr;
         HIP_CHECK(hipMalloc(&p, bytes));
@@ -354,8 +350,15 @@ HaloSamPcsEngine* halo_pcs_create(const char* pcs_safetensors_path, int verbose)
         return p;
     };
 
-    // CLIP text encoder
-    eng->tok_embed  = st.upload<__half>(eng->owned, "backbone.language_backbone.encoder.token_embedding.weight");
+    // CLIP text encoder (demand-page token_embedding via mmap — saves ~96 MiB GPU GTT!)
+    auto tok_it = st.meta.find("backbone.language_backbone.encoder.token_embedding.weight");
+    if (tok_it == st.meta.end() || tok_it->second.shape.size() != 2 || tok_it->second.shape[1] != 1024) {
+        delete eng;
+        return nullptr;
+    }
+    eng->clip_vocab = static_cast<int>(tok_it->second.shape[0]);
+    eng->tok_embed_mmap = reinterpret_cast<const __half*>(st.data_base + tok_it->second.off0);
+    madvise(st.mapped, st.file_sz, MADV_RANDOM);
     eng->pos_embed  = st.upload<__half>(eng->owned, "backbone.language_backbone.encoder.positional_embedding");
     eng->ln_final_w = st.upload<__half>(eng->owned, "backbone.language_backbone.encoder.ln_final.weight");
     eng->ln_final_b = st.upload<__half>(eng->owned, "backbone.language_backbone.encoder.ln_final.bias");
@@ -582,10 +585,16 @@ int halo_pcs_encode_text(
     if (!eng || !token_ids_32 || !out_text_32x256_dev || !out_pad_mask_32_dev) return -1;
 
     uint8_t h_pad[32];
+    __half h_emb[32 * 1024];
     for (int i = 0; i < 32; ++i) {
-        h_pad[i] = (token_ids_32[i] == 0) ? 1 : 0;
+        int tid = token_ids_32[i];
+        h_pad[i] = (tid == 0) ? 1 : 0;
+        if (tid < 0 || tid >= eng->clip_vocab) tid = 0;
+        std::memcpy(h_emb + static_cast<size_t>(i) * 1024,
+                    eng->tok_embed_mmap + static_cast<size_t>(tid) * 1024,
+                    1024 * sizeof(__half));
     }
-    HIP_CHECK(hipMemcpyAsync(eng->tok_ids_dev, token_ids_32, 32 * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(eng->clip_x, h_emb, sizeof(h_emb), hipMemcpyHostToDevice, stream));
     HIP_CHECK(hipMemcpyAsync(out_pad_mask_32_dev, h_pad, 32, hipMemcpyHostToDevice, stream));
 
     if (eng->clip_graph_exec) {
